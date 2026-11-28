@@ -577,6 +577,33 @@ impl PosKf {
         Some((y, s))
     }
 
+    /// Seconds since a range was last fused or re-seeded the ground
+    /// (infinite before the first).
+    pub fn range_age_s(&self) -> f32 {
+        self.range_age_s
+    }
+
+    /// Height above ground is usable: a range was fused within
+    /// `max_age_s` and the estimate's 1σ is under `max_sigma_m`.
+    pub fn hagl_valid(&self, max_age_s: f32, max_sigma_m: f32) -> bool {
+        self.range_age_s <= max_age_s && self.height_above_ground().1 <= max_sigma_m
+    }
+
+    /// At arm the baro reference is re-anchored and the origin is the
+    /// vehicle on the ground, so the baro error and the ground height are
+    /// both known to be zero. Clears their values, variances and
+    /// cross-covariances.
+    pub fn reset_ground_and_baro_error(&mut self) {
+        for idx in [IDX_BARO_BIAS, IDX_GROUND_D] {
+            self.x[idx] = 0.0;
+            for i in 0..KF_NX {
+                self.p_cov[(idx, i)] = 0.0;
+                self.p_cov[(i, idx)] = 0.0;
+            }
+        }
+        self.range_fail_run = 0;
+    }
+
     /// Set how long after a fused range the baro error keeps accruing
     /// process noise (RangeFusionParams::live_s).
     pub fn set_range_live_s(&mut self, live_s: f32) {
@@ -902,6 +929,26 @@ mod tests {
         assert_eq!(kf.altitude_up(), alt);
         assert!((kf.x[IDX_GROUND_D] + 6.1).abs() < 0.2, "gd = {}", kf.x[IDX_GROUND_D]);
         assert_eq!(kf.update_range(19.0, 0.35, &RF), RangeFuse::Fused);
+    }
+
+    #[test]
+    fn arm_reset_clears_ground_and_baro_error() {
+        let p = PosKfParams { baro_bias_rw: 0.05, ..PosKfParams::FIRMWARE };
+        let mut kf = PosKf::with_params([0.0, 0.0, -20.0], &p);
+        for _ in 0..500 {
+            kf.x[3] = 2.0;
+            kf.predict([0.0; 3], 0.01);
+            kf.update_baro(21.0);
+            kf.update_range(18.0, 0.35, &RF);
+        }
+        assert!(kf.baro_bias() != 0.0 && kf.x[IDX_GROUND_D] != 0.0);
+        assert!(kf.hagl_valid(1.0, 1.0));
+        kf.reset_ground_and_baro_error();
+        assert_eq!((kf.baro_bias(), kf.x[IDX_GROUND_D]), (0.0, 0.0));
+        for i in 0..KF_NX {
+            assert_eq!(kf.p_cov[(i, IDX_BARO_BIAS)], 0.0);
+            assert_eq!(kf.p_cov[(IDX_GROUND_D, i)], 0.0);
+        }
     }
 
     /// Tilt correction: level is identity; 20 deg roll scales by cos 20;

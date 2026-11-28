@@ -161,7 +161,10 @@ use drivers::nmea::{GpsData, NmeaParser};
 use drivers::wt901b::{
     ImuData, UPDATED_ACCEL, UPDATED_ANGLE, UPDATED_GYRO, UPDATED_QUAT,
 };
-use estimation::{geodetic_to_local_ned, gps_velocity_ned, PosKf, PosKfParams};
+use estimation::{
+    geodetic_to_local_ned, gps_velocity_ned, range_to_vertical, PosKf, PosKfParams, RangeFuse,
+    RangeFusionParams,
+};
 
 // ---- Flight modes ----
 
@@ -2164,6 +2167,22 @@ async fn pos_kf_task() {
     // value that flies. The KF lets baro dominate altitude via the much
     // smaller σ_baro.
     let mut kf = PosKf::with_params([0.0, 0.0, 0.0], &PosKfParams::FIRMWARE);
+    kf.set_range_live_s(RangeFusionParams::FIRMWARE.live_s);
+
+    // Rangefinder geometry. Boresight in the FRD body frame: straight down
+    // for a downward mount. RANGE_GROUND_READING_M is the vertical range
+    // the sensor reports with the vehicle resting on flat ground; it is
+    // subtracted so height above ground is 0 at touchdown, matching the
+    // ground state, which is zeroed at arm with the vehicle on the ground.
+    // 0 until a mount exists (the PTGC-12X cannot measure below 5 m).
+    const RANGE_BORESIGHT_BODY: [f32; 3] = [0.0, 0.0, 1.0];
+    const RANGE_GROUND_READING_M: f32 = 0.0;
+    // Height above ground is published as valid while a range was fused
+    // within this time and the estimate's 1σ is under this bound.
+    const HAGL_VALID_AGE_S: f32 = 1.0;
+    const HAGL_VALID_SIGMA_M: f32 = 1.0;
+    let mut range_fused_sec: u32 = 0;
+    let mut range_rejected_sec: u32 = 0;
 
     // Baro state. `p_ref_pa` is provisional from the first baro
     // sample, then re-anchored on the Disarmed→Armed event so
@@ -2429,6 +2448,37 @@ async fn pos_kf_task() {
             baro_updates_sec = baro_updates_sec.wrapping_add(1);
         }
 
+        // ---- Rangefinder update (sensor-driven, ~3 Hz) ----
+        // Slant range -> vertical with the MEKF attitude; R inflated by
+        // (vz * latency)^2, using the sender's reported age when there is
+        // one. Gating and terrain-step handling are in PosKf::update_range.
+        if let Some(r) = RANGE_DATA.try_take() {
+            if let (drivers::range::RangeReading::Valid { range_m, sigma_m }, Some(imu)) =
+                (r.reading, last_imu)
+            {
+                let rf = &RangeFusionParams::FIRMWARE;
+                if let Some((vertical, cos_tilt)) =
+                    range_to_vertical(range_m, imu.quaternion, RANGE_BORESIGHT_BODY, rf.max_tilt_deg)
+                {
+                    let latency_s = match r.age_ms {
+                        Some(a) => f32::from(a) * 1e-3 + r.t_rx.elapsed().as_micros() as f32 * 1e-6,
+                        None => rf.latency_s,
+                    };
+                    let s_v = sigma_m * cos_tilt;
+                    let lag = kf.vz_up() * latency_s;
+                    let sigma = libm::sqrtf(s_v * s_v + lag * lag);
+                    match kf.update_range(vertical - RANGE_GROUND_READING_M, sigma, rf) {
+                        RangeFuse::Fused => range_fused_sec = range_fused_sec.wrapping_add(1),
+                        RangeFuse::Rejected => range_rejected_sec = range_rejected_sec.wrapping_add(1),
+                        RangeFuse::Reseeded => defmt::info!(
+                            "PosKF: ground re-seeded from range (terrain step), hagl={=f32}m",
+                            kf.height_above_ground().0
+                        ),
+                    }
+                }
+            }
+        }
+
         // ---- Arm-time frame re-origin ----
         // Fired once on Disarmed→Armed by the navigation task. Re-anchor
         // both provisional origins to the current sensor state and zero
@@ -2479,6 +2529,9 @@ async fn pos_kf_task() {
             for i in 0..6 {
                 kf.x[i] = 0.0;
             }
+            // p_ref was just re-anchored and the vehicle is on the ground
+            // at the new origin: baro error and ground height are zero.
+            kf.reset_ground_and_baro_error();
 
             // Signal to the navigation task that the re-origin for this arm
             // has landed (the published estimate now reflects the zero).
@@ -2532,6 +2585,9 @@ async fn pos_kf_task() {
             home_latched,
             gps_fresh,
             arm_origin_seq,
+            hagl_m: kf.height_above_ground().0,
+            hagl_sigma_m: kf.height_above_ground().1,
+            hagl_valid: kf.hagl_valid(HAGL_VALID_AGE_S, HAGL_VALID_SIGMA_M),
         };
         POS_ESTIMATE.signal(est);
 
@@ -2567,6 +2623,19 @@ async fn pos_kf_task() {
                     gps_vel_fuses_sec,
                 );
             }
+            if range_fused_sec + range_rejected_sec > 0 || est.hagl_valid {
+                defmt::info!(
+                    "PosKF range: {} fused {} rejected /s | hagl={=f32}m (1s {=f32}m, valid={}) baro_err={=f32}m",
+                    range_fused_sec,
+                    range_rejected_sec,
+                    est.hagl_m,
+                    est.hagl_sigma_m,
+                    est.hagl_valid,
+                    kf.baro_bias(),
+                );
+            }
+            range_fused_sec = 0;
+            range_rejected_sec = 0;
             baro_updates_sec = 0;
             gps_signals_sec = 0;
             gps_pos_fuses_sec = 0;

@@ -151,6 +151,13 @@ pub struct PosEstimate {
     /// landed — otherwise it would capture stale pre-zero targets and lurch
     /// on arm.
     pub arm_origin_seq: u32,
+    /// Vertical height of the vehicle above the ground (m), from the
+    /// rangefinder-aided PosKF, and its 1σ. Meaningful only when
+    /// `hagl_valid`: a range was fused recently and the estimate is tight.
+    /// Without a rangefinder it is never valid.
+    pub hagl_m: f32,
+    pub hagl_sigma_m: f32,
+    pub hagl_valid: bool,
 }
 
 /// Seconds without a good, new GPS position fix after which the GPS

@@ -29,7 +29,7 @@ d`).
 | USB-C                  | DFU flashing                      | ✅ verified — no SWD on this board             |
 | UART4 (PD1/PD0)        | DisplayPort / VTX (T4/R4)         | ⚪ not wired                                   |
 | USART3                 | ESC telemetry (T3/R3)             | ⚪ not wired                                   |
-| UART7 (PE8 TX / PE7 RX) | PTGC-12X laser rangefinder (T7/R7, 115200) | 🟡 2026-11-28: driver + task in firmware, host-tested; not wired. Publishes `RANGE_DATA` (`drivers::range::RangeSample`: source, valid/no-return, slant range, 1σ, receive time, age, seq); no estimator consumer yet. Module needs its own 3.3 V supply (≤1.5 W) and ENABLE to GND. |
+| UART7 (PE8 TX / PE7 RX) | PTGC-12X laser rangefinder (T7/R7, 115200) | 🟡 2026-11-28: driver + task in firmware, host-tested; not wired. Publishes `RANGE_DATA` (`drivers::range::RangeSample`: source, valid/no-return, slant range, 1σ, receive time, age, seq), fused by `pos_kf_task` into height above ground and baro-error correction (sim/ITERATIONS.md row 24); `PosEstimate.hagl_*` carries the result. `RANGE_GROUND_READING_M` (main.rs) must be set once a mount exists. Module needs its own 3.3 V supply (≤1.5 W) and ENABLE to GND. |
 | UART8 (PE1 TX / PE0 RX) | General purpose (T8/R8)          | ⚪ available                                   |
 | SPI2 (PB13/14/15) + PB12 | AT7456E OSD (MAX7456-compatible) | ⚪ no driver yet                               |
 
@@ -51,7 +51,8 @@ d`).
   and gyro (8 kHz predict). Gyro bias bounded to 0.3–0.5 dps; innovation
   gate rejects ~0% at rest and ~25% under aggressive motion. Sensor
   frame mapped to NED via `BODY_SIGN=[+1,-1,-1]`.
-- **Position**: 6-state linear PosKF (pn, pe, pz, vn, ve, vz) running
+- **Position**: linear PosKF (pn, pe, pz, vn, ve, vz, plus baro error and
+  ground height since 2026-11-28; see estimation.rs) running
   at 100 Hz predict. Baro and GPS fuse as independent measurement
   paths — pilot decides what to fly with via the soft arm gate
   (`baro_ready || gps_home_latched`).
@@ -420,7 +421,7 @@ All host-tested (`cargo test --lib --no-default-features --target x86_64-unknown
 | Position PD      | `control/position.rs`    | Horizontal hold, world→body rotation, tilt-limited — **written, not yet wired** |
 | Quad-X mixer     | `control/mixer.rs`       | Airmode + no-airmode paths, phantom-thrust prevention         |
 | Arming FSM       | `control/arming.rs`      | Pre-arm (thr/lvl/imu/rc/altitude_ref), soft baro-or-GPS gate, failsafe-on-RC-loss (never disarms; control loop chooses descent), IMU-loss-only auto-disarm |
-| PosKF            | `estimation.rs`          | 6-state linear KF; GPS position + GPS velocity + baro + IMU predict |
+| PosKF            | `estimation.rs`          | 8-state linear KF (p, v, baro error, ground height); GPS position + GPS velocity + baro + rangefinder + IMU predict |
 | MEKF             | `attitude_mekf.rs`       | Quaternion MEKF with gyro-bias state, 8 kHz predict          |
 | CRSF parser      | `drivers/crsf.rs`        | Byte streaming, 11-bit unpack, link stats, CRC8              |
 | NMEA parser      | `drivers/nmea.rs`        | GGA/RMC/GSA/VTG, 3D fix detection, checksum                  |
@@ -441,7 +442,7 @@ All host-tested (`cargo test --lib --no-default-features --target x86_64-unknown
 ### Control cascade
 
 ```
-PosKF (100 Hz) ← GPS + baro (25 Hz) + IMU predict
+PosKF (100 Hz) ← GPS + baro (25 Hz) + rangefinder (~3 Hz) + IMU predict
       │
       ▼
 Position PD (5 Hz)  ← [written, not yet wired]
