@@ -54,7 +54,7 @@ use crate::imu_filter::{Biquad, ImuFilterParams};
 use crate::sim::degrade::{Degradation, Degrader};
 use crate::sim::harness::{FailCause, Rates, Tunables, FLYAWAY_MARGIN_M};
 use crate::sim::mag_sim::{MagSim, MagSimParams};
-use crate::sim::sensors::{BaroSim, GpsSim};
+use crate::sim::sensors::{BaroSim, GpsSim, RangeSim, RangeSimParams, Terrain};
 use crate::sim::{MotorForces, QuadParams, QuadSim};
 
 use core::f32::consts::PI;
@@ -202,6 +202,16 @@ pub struct EstScenario {
     /// Close every controller on the true state instead of the estimates.
     /// The estimator still runs on the same sensor stream and is scored.
     pub control_on_truth: bool,
+    /// Ground shape. `Terrain::FLAT` (the default) is the ground plane at
+    /// the origin's height, as before terrain existed.
+    pub terrain: Terrain,
+    /// Downward rangefinder. `RangeSimParams::OFF` produces no samples.
+    pub range: RangeSimParams,
+    /// Under `pos_hold`, the position target moves from the origin at this
+    /// NED horizontal velocity, m/s, from `track_start_s`. Zero holds the
+    /// origin.
+    pub track_vel_ne: [f32; 2],
+    pub track_start_s: f32,
 }
 
 impl EstScenario {
@@ -233,6 +243,10 @@ impl EstScenario {
             yaw_steps: [(f32::INFINITY, 0.0); MAX_ALT_STEPS],
             n_yaw_steps: 0,
             control_on_truth: false,
+            terrain: Terrain::FLAT,
+            range: RangeSimParams::OFF,
+            track_vel_ne: [0.0; 2],
+            track_start_s: 0.0,
         }
     }
 }
@@ -258,6 +272,14 @@ pub struct EstRun {
     pub accel_implausible: u64,
     pub accel_implausible_unclipped: u64,
     pub accel_updates_applied: u64,
+    /// Rangefinder samples delivered: valid / no-return.
+    pub range_valid: u64,
+    pub range_noreturn: u64,
+    /// Height-above-ground error (PosKF minus truth), scored only when the
+    /// rangefinder is enabled.
+    pub hagl_sq: f64,
+    pub hagl_samples: u64,
+    pub hagl_err_max_m: f32,
     pub thrust_aid_updates: u64,
     pub accel_updates_rejected: u64,
     pub rail_steps: u64,
@@ -419,6 +441,8 @@ pub fn run_traced(
         sc.baro_drift_tau_s,
         seed ^ 0xBA50_0000,
     );
+    let mut range = RangeSim::new(sc.range, seed ^ 0x5A4E_0000);
+    let mut pending_range: Option<Option<f32>> = None;
 
     // Front-end filters, as ImuFilter in the IMU read task.
     let fs = 1.0 / dt;
@@ -500,6 +524,14 @@ pub fn run_traced(
         }
         if let Some(b) = baro.tick(dt, -sim.state.z) {
             pending_baro = Some(b);
+        }
+        if sc.range.enabled() {
+            // Boresight along body +z (downward mount), true attitude.
+            let bd = quat_rotate(sim.state.q, [0.0, 0.0, 1.0])[2];
+            let ground = sc.terrain.height_up(sim.state.x, sim.state.y);
+            if let Some(r) = range.tick(dt, -sim.state.z, ground, bd) {
+                pending_range = Some(r);
+            }
         }
 
         let truth = sim.read_imu();
@@ -658,6 +690,12 @@ pub fn run_traced(
             if let Some(b) = pending_baro.take() {
                 kf.update_baro(b);
             }
+            if let Some(r) = pending_range.take() {
+                match r {
+                    Some(_) => out.range_valid += 1,
+                    None => out.range_noreturn += 1,
+                }
+            }
             if p.lost_zero_vel_sigma > 0.0
                 && gps_was_fresh
                 && !gps_accel.is_fresh()
@@ -714,7 +752,7 @@ pub fn run_traced(
             thrust = alt_ctrl.update(alt_target, alt_up, vz_up, dt_outer);
             if sc.pos_hold {
                 pos_ctrl.set_compensation(gps_accel.is_fresh(), dt_outer);
-                let po = pos_ctrl.update(pos, vel, [0.0, 0.0], e[2]);
+                let po = pos_ctrl.update(pos, vel, track_target(sc, t), e[2]);
                 att_ref = [po.roll_rad * RAD2DEG, po.pitch_rad * RAD2DEG];
                 mpc.set_reference([po.roll_rad, po.pitch_rad, yaw_ref], [0.0; 3]);
             }
@@ -738,14 +776,18 @@ pub fn run_traced(
 
         // ---- Failure, as run_case ----
         let (roll, pitch, alt) = (sim.state.roll, sim.state.pitch, -sim.state.z);
-        let horiz = libm::sqrtf(sim.state.x * sim.state.x + sim.state.y * sim.state.y);
+        // Distance from the position target (the origin unless tracking).
+        let tgt = track_target(sc, t);
+        let (dn, de) = (sim.state.x - tgt[0], sim.state.y - tgt[1]);
+        let horiz = libm::sqrtf(dn * dn + de * de);
+        let ground_up = sc.terrain.height_up(sim.state.x, sim.state.y);
         let cause = if !roll.is_finite() || !pitch.is_finite() || !alt.is_finite()
             || !kf.x[2].is_finite() || !mekf.quaternion()[0].is_finite()
         {
             Some(FailCause::NonFinite)
         } else if roll.abs() > 90.0 || pitch.abs() > 90.0 {
             Some(FailCause::Diverged)
-        } else if alt <= 0.0 {
+        } else if alt <= ground_up {
             Some(FailCause::Crashed)
         } else if alt > alt_target.max(sc.start_alt) + FLYAWAY_MARGIN_M {
             Some(FailCause::Flyaway)
@@ -838,6 +880,12 @@ pub fn run_traced(
                 out.nees_pv_in95 += (npv <= chi2_95(6)) as u64;
                 out.nees_samples += 1;
             }
+            if sc.range.enabled() {
+                let hge = kf.height_above_ground().0 - (alt - ground_up);
+                out.hagl_sq += (hge * hge) as f64;
+                out.hagl_samples += 1;
+                out.hagl_err_max_m = out.hagl_err_max_m.max(hge.abs());
+            }
             out.tilt_err_max_deg = out.tilt_err_max_deg.max(tilt);
             out.alt_err_max_m = out.alt_err_max_m.max(ae.abs());
             out.horiz_err_max_m = out.horiz_err_max_m.max(he);
@@ -862,6 +910,13 @@ pub fn run_traced(
     ];
     out.bias_err_dps = libm::sqrtf(be[0] * be[0] + be[1] * be[1] + be[2] * be[2]);
     out
+}
+
+/// The position-hold target at time `t`: the origin, or a constant-
+/// velocity track from it.
+fn track_target(sc: &EstScenario, t: f32) -> [f32; 2] {
+    let s = (t - sc.track_start_s).max(0.0);
+    [sc.track_vel_ne[0] * s, sc.track_vel_ne[1] * s]
 }
 
 #[cfg(test)]

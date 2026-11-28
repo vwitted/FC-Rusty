@@ -245,6 +245,149 @@ impl BaroSim {
     }
 }
 
+// ---- Terrain ----
+
+/// Ground height, metres UP, as a function of NED horizontal position.
+/// Zero at the origin (the vehicle arms on the ground there), a planar
+/// slope, plus an optional step that applies north of `step_n_m`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Terrain {
+    /// Rise per metre north and per metre east, m/m.
+    pub slope_ne: [f32; 2],
+    /// North position of the step, m. Must be > 0 so the origin stays at 0.
+    pub step_n_m: f32,
+    /// Height of the step, m (positive: ground rises).
+    pub step_height_m: f32,
+}
+
+impl Terrain {
+    pub const FLAT: Terrain = Terrain { slope_ne: [0.0; 2], step_n_m: f32::INFINITY, step_height_m: 0.0 };
+
+    pub fn is_flat(&self) -> bool {
+        *self == Self::FLAT
+    }
+
+    /// Ground height up at (north, east), m.
+    pub fn height_up(&self, n: f32, e: f32) -> f32 {
+        let step = if n >= self.step_n_m { self.step_height_m } else { 0.0 };
+        self.slope_ne[0] * n + self.slope_ne[1] * e + step
+    }
+}
+
+// ---- Rangefinder ----
+
+/// Downward rangefinder model. Off unless `rate_hz > 0`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RangeSimParams {
+    pub rate_hz: f32,
+    /// 1σ noise: sigma_abs + sigma_prop * range, m.
+    pub sigma_abs: f32,
+    pub sigma_prop: f32,
+    /// Returns outside [min_m, max_m] are reported as no-return.
+    pub min_m: f32,
+    pub max_m: f32,
+    /// Probability per sample of a false return: a valid-looking range
+    /// drawn uniformly from [min_m, true range].
+    pub false_rate: f32,
+    /// Probability per sample of no return despite a target in range.
+    pub dropout: f32,
+    /// Delay from measurement to delivery, s.
+    pub latency_s: f32,
+    /// Boresight angle from vertical beyond which there is no usable
+    /// return, deg.
+    pub max_tilt_deg: f32,
+}
+
+impl RangeSimParams {
+    pub const OFF: RangeSimParams = RangeSimParams {
+        rate_hz: 0.0,
+        sigma_abs: 0.0,
+        sigma_prop: 0.0,
+        min_m: 0.0,
+        max_m: 0.0,
+        false_rate: 0.0,
+        dropout: 0.0,
+        latency_s: 0.0,
+        max_tilt_deg: 60.0,
+    };
+
+    pub fn enabled(&self) -> bool {
+        self.rate_hz > 0.0
+    }
+}
+
+/// One delivered rangefinder sample: Some(slant range m) or None for
+/// no return.
+pub type RangeOut = Option<f32>;
+
+const RANGE_QUEUE: usize = 8;
+
+pub struct RangeSim {
+    p: RangeSimParams,
+    period: f32,
+    time_accum: f32,
+    now: f32,
+    /// (delivery time, sample), oldest first.
+    queue: [(f32, RangeOut); RANGE_QUEUE],
+    queued: usize,
+    rng: Rng,
+}
+
+impl RangeSim {
+    pub fn new(p: RangeSimParams, seed: u64) -> Self {
+        let period = if p.enabled() { 1.0 / p.rate_hz } else { f32::INFINITY };
+        Self { p, period, time_accum: 0.0, now: 0.0, queue: [(0.0, None); RANGE_QUEUE], queued: 0, rng: Rng::new(seed) }
+    }
+
+    /// Advance `dt` s. `alt_up` is the true altitude above the origin,
+    /// `ground_up` the true ground height below the vehicle, and
+    /// `boresight_down` the NED down-component of the true boresight
+    /// direction (cos of its angle from vertical). The slant range is
+    /// computed against locally flat ground. Returns a sample when one is
+    /// due for delivery.
+    pub fn tick(&mut self, dt: f32, alt_up: f32, ground_up: f32, boresight_down: f32) -> Option<RangeOut> {
+        if !self.p.enabled() {
+            return None;
+        }
+        self.now += dt;
+        self.time_accum += dt;
+        if self.time_accum >= self.period {
+            self.time_accum -= self.period;
+            let s = self.measure(alt_up - ground_up, boresight_down);
+            if self.queued < RANGE_QUEUE {
+                self.queue[self.queued] = (self.now + self.p.latency_s, s);
+                self.queued += 1;
+            }
+        }
+        if self.queued > 0 && self.now >= self.queue[0].0 {
+            let out = self.queue[0].1;
+            self.queue.copy_within(1..self.queued, 0);
+            self.queued -= 1;
+            return Some(out);
+        }
+        None
+    }
+
+    fn measure(&mut self, hagl: f32, boresight_down: f32) -> RangeOut {
+        let min_cos = libm::cosf(self.p.max_tilt_deg.to_radians());
+        // Draw every random number every time so the stream does not
+        // depend on which branch is taken.
+        let (u_drop, u_false, u_pick, n) =
+            (self.rng.uniform(), self.rng.uniform(), self.rng.uniform(), self.rng.normal());
+        if boresight_down < min_cos || hagl <= 0.0 {
+            return None;
+        }
+        let truth = hagl / boresight_down;
+        if truth < self.p.min_m || truth > self.p.max_m || u_drop < self.p.dropout {
+            return None;
+        }
+        if u_false < self.p.false_rate {
+            return Some(self.p.min_m + u_pick * (truth - self.p.min_m));
+        }
+        Some(truth + (self.p.sigma_abs + self.p.sigma_prop * truth) * n)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +522,70 @@ mod tests {
             }
         }
         assert!((99..=100).contains(&fixes), "got {fixes}");
+    }
+
+    // ---- Terrain and rangefinder ----
+
+    #[test]
+    fn terrain_is_zero_at_origin_and_steps_north() {
+        let t = Terrain { slope_ne: [0.05, 0.0], step_n_m: 60.0, step_height_m: 6.0 };
+        assert_eq!(t.height_up(0.0, 0.0), 0.0);
+        assert!((t.height_up(40.0, 10.0) - 2.0).abs() < 1e-6);
+        assert!((t.height_up(60.0, 0.0) - 9.0).abs() < 1e-6);
+        assert!(Terrain::FLAT.is_flat());
+    }
+
+    fn clean() -> RangeSimParams {
+        RangeSimParams { rate_hz: 10.0, min_m: 5.0, max_m: 1200.0, ..RangeSimParams::OFF }
+    }
+
+    #[test]
+    fn range_is_slant_range_over_local_ground() {
+        let mut r = RangeSim::new(clean(), 1);
+        // 20 m up over ground 2 m up, boresight 60 deg from vertical:
+        // 18 m vertical, 36 m slant.
+        let mut got = None;
+        for _ in 0..1000 {
+            if let Some(s) = r.tick(0.001, 20.0, 2.0, 0.5) {
+                got = Some(s);
+                break;
+            }
+        }
+        assert!((got.unwrap().unwrap() - 36.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn range_below_minimum_is_no_return() {
+        let mut r = RangeSim::new(clean(), 1);
+        let mut got = None;
+        for _ in 0..1000 {
+            if let Some(s) = r.tick(0.001, 3.0, 0.0, 1.0) {
+                got = Some(s);
+                break;
+            }
+        }
+        assert_eq!(got, Some(None));
+    }
+
+    #[test]
+    fn range_is_delivered_after_latency() {
+        let mut r = RangeSim::new(RangeSimParams { latency_s: 0.3, ..clean() }, 1);
+        let mut first_t = None;
+        for k in 1..=2000 {
+            if r.tick(0.001, 20.0, 0.0, 1.0).is_some() {
+                first_t = Some(k as f32 * 0.001);
+                break;
+            }
+        }
+        // First measurement at 0.1 s, delivered at 0.4 s.
+        assert!((first_t.unwrap() - 0.4).abs() < 0.0015, "{:?}", first_t);
+    }
+
+    #[test]
+    fn range_off_produces_nothing() {
+        let mut r = RangeSim::new(RangeSimParams::OFF, 1);
+        for _ in 0..10_000 {
+            assert!(r.tick(0.001, 20.0, 0.0, 1.0).is_none());
+        }
     }
 }

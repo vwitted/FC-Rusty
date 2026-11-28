@@ -288,6 +288,26 @@ fn load_scenario(path: &str, overrides: &BTreeMap<String, Val>) -> Scenario {
             "baro.sigma" => sc.baro_sigma = v.num(k),
             "baro.drift_sigma" => sc.baro_drift_sigma = v.num(k),
             "baro.drift_tau_s" => sc.baro_drift_tau_s = v.num(k),
+            "terrain.slope_ne" => {
+                let x = v.nums(k);
+                sc.terrain.slope_ne = [x[0], x[1]];
+            }
+            "terrain.step_n_m" => sc.terrain.step_n_m = v.num(k),
+            "terrain.step_height_m" => sc.terrain.step_height_m = v.num(k),
+            "range.rate_hz" => sc.range.rate_hz = v.num(k),
+            "range.sigma_abs" => sc.range.sigma_abs = v.num(k),
+            "range.sigma_prop" => sc.range.sigma_prop = v.num(k),
+            "range.min_m" => sc.range.min_m = v.num(k),
+            "range.max_m" => sc.range.max_m = v.num(k),
+            "range.false_rate" => sc.range.false_rate = v.num(k),
+            "range.dropout" => sc.range.dropout = v.num(k),
+            "range.latency_s" => sc.range.latency_s = v.num(k),
+            "range.max_tilt_deg" => sc.range.max_tilt_deg = v.num(k),
+            "track_vel_ne" => {
+                let x = v.nums(k);
+                sc.track_vel_ne = [x[0], x[1]];
+            }
+            "track_start_s" => sc.track_start_s = v.num(k),
             // The controller is part of the exam, not a tunable here.
             "ctrl.rate_kp" => s.tun.rate.kp = v.num(k),
             "ctrl.rate_ki" => s.tun.rate.ki = v.num(k),
@@ -385,6 +405,13 @@ fn run_scenario(s: &Scenario, detail: bool) -> Score {
                 100.0 * r.rail_steps as f64 / r.steps.max(1) as f64,
                 r.bias_err_dps,
             );
+            if s.sc.range.enabled() {
+                let hagl_rms = (r.hagl_sq / r.hagl_samples.max(1) as f64).sqrt();
+                eprintln!(
+                    "{:<22} seed {seed}: range valid/noreturn={}/{} hagl_rms={:.3}m hagl_max={:.2}m",
+                    s.name, r.range_valid, r.range_noreturn, hagl_rms, r.hagl_err_max_m,
+                );
+            }
         }
     }
     score(s, &runs)
