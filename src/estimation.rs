@@ -1,15 +1,26 @@
-// estimation.rs — Linear 6-state position/velocity Kalman filter
+// estimation.rs — Linear 8-state position/velocity Kalman filter
 //
-// State:   x = [px, py, pz, vx, vy, vz]   (metres, m/s, NED)
+// State:   x = [px, py, pz, vx, vy, vz, b, gd]
+//          px..vz  NED position (m) and velocity (m/s)
+//          b       baro altitude error, m: the baro reads (-pz + b), so a
+//                  positive b means the baro reads HIGH
+//          gd      NED down-coordinate of the ground below the vehicle, m
+//                  (positive = ground below the origin); height above
+//                  ground is gd - pz
 // Input:   u = [ax, ay, az]                (m/s², world NED kinematic accel)
-// Measure: z_gps  = [px, py, pz]           (NED position, m)
-//          z_baro = -pz                    (altitude positive up, m)
+// Measure: z_gps   = [px, py, pz]          (NED position, m)
+//          z_baro  = -pz + b               (altitude positive up, m)
+//          z_range = gd - pz               (vertical height above ground, m)
 //
-// The attitude solution lives *outside* this filter — the WT901B's
-// onboard Kalman fuses accel+gyro+mag into a quaternion/Euler solution,
-// so by the time the caller asks this KF to predict, it has already
-// rotated the body-frame specific force into the world frame and added
-// gravity. That reduction makes the position filter **linear**, which
+// b and gd are decoupled from the kinematic states unless their process
+// noise and initial variance are non-zero or a range is fused. With the
+// default zero baro-bias noise, b stays exactly 0 and the filter is the
+// 6-state filter it replaced.
+//
+// The attitude solution lives *outside* this filter — the MEKF
+// (attitude_mekf.rs) provides it, so by the time the caller asks this KF
+// to predict, it has already rotated the body-frame specific force into
+// the world frame and added gravity. That reduction makes the position filter **linear**, which
 // is both cheap enough to run every PID tick and well-conditioned for
 // fixed-gain firmware use.
 //
@@ -25,13 +36,29 @@
 //     Q = σ_a² · [ ¼dt⁴·I₃   ½dt³·I₃ ]
 //                [ ½dt³·I₃     dt²·I₃ ]
 //
+// b and gd are random walks (identity in F):
+//     Q_b  = baro_bias_rw² · dt
+//     Q_gd = terrain_sigma_per_sqrt_m² · |v_horizontal| · dt
+// so the ground estimate loosens with distance travelled, not with time:
+// hovering over one spot, the ground below does not change.
+//
 // Joseph-form updates are not used (we're f32 fixed-dimension, not
 // quadruple-product-deep), but covariance symmetry is enforced after
 // each update for numerical hygiene.
 
 use nalgebra::{Matrix3, SMatrix, SVector, Vector2, Vector3};
 
-pub const KF_NX: usize = 6;
+/// Full state length.
+pub const KF_NX: usize = 8;
+/// Kinematic states [px, py, pz, vx, vy, vz].
+pub const KF_NKIN: usize = 6;
+/// Index of the baro altitude error.
+pub const IDX_BARO_BIAS: usize = 6;
+/// Index of the ground down-coordinate.
+pub const IDX_GROUND_D: usize = 7;
+/// Cap on the ground variance, m². Without range fusion it grows with
+/// distance and is otherwise unused; the cap keeps it finite.
+const GROUND_VAR_MAX: f32 = 1.0e6;
 
 /// Noise parameters for `PosKf`. One definition shared by the firmware's
 /// `pos_kf_task` and the host evaluation loop (`sim::est_eval`), so a value
@@ -54,6 +81,13 @@ pub struct PosKfParams {
     /// too confident to follow the aircraft and the altitude loop goes
     /// unstable (measured: 4/4 diverged at 2 m/s², 0/4 from 12 to 24).
     pub coast_sigma_a: f32,
+    /// Baro-error random walk, m/√s. 0 freezes b at 0 (baro taken as
+    /// unbiased, the 6-state behaviour).
+    pub baro_bias_rw: f32,
+    /// Initial 1σ of the baro error, m.
+    pub baro_bias_init_sigma: f32,
+    /// Ground-height random walk per metre travelled horizontally, m/√m.
+    pub terrain_sigma_per_sqrt_m: f32,
 }
 
 impl PosKfParams {
@@ -64,6 +98,9 @@ impl PosKfParams {
         sigma_gps_v: 5.0,
         sigma_baro: 0.3,
         coast_sigma_a: 16.0,
+        baro_bias_rw: 0.0,
+        baro_bias_init_sigma: 0.0,
+        terrain_sigma_per_sqrt_m: 0.1,
     };
 }
 
@@ -75,7 +112,7 @@ impl Default for PosKfParams {
 
 /// Linear position/velocity Kalman filter.
 pub struct PosKf {
-    /// State estimate [px, py, pz, vx, vy, vz] (NED).
+    /// State estimate [px, py, pz, vx, vy, vz, b, gd] (see file header).
     pub x: SVector<f32, KF_NX>,
     /// State covariance.
     pub p_cov: SMatrix<f32, KF_NX, KF_NX>,
@@ -88,6 +125,10 @@ pub struct PosKf {
     sigma_gps_v: f32,
     /// 1σ baro altitude noise (m).
     sigma_baro: f32,
+    /// Baro-error random walk, m/√s.
+    baro_bias_rw: f32,
+    /// Ground-height random walk per metre travelled, m/√m.
+    terrain_sigma_per_sqrt_m: f32,
 }
 
 impl PosKf {
@@ -115,6 +156,9 @@ impl PosKf {
         p_cov[(3, 3)] = 0.25; // 0.5 m/s σ
         p_cov[(4, 4)] = 0.25;
         p_cov[(5, 5)] = 0.25;
+        // b: exactly 0 and frozen (no noise). gd: the ground is taken to
+        // be at the origin's height (the origin is set on the ground at
+        // arm) with zero variance; it only loosens with distance.
 
         Self {
             x,
@@ -123,17 +167,36 @@ impl PosKf {
             sigma_gps_h,
             sigma_gps_v,
             sigma_baro,
+            baro_bias_rw: 0.0,
+            terrain_sigma_per_sqrt_m: PosKfParams::FIRMWARE.terrain_sigma_per_sqrt_m,
         }
     }
 
     /// `new_at` with the noise figures taken from a `PosKfParams`.
     pub fn with_params(position_ned: [f32; 3], p: &PosKfParams) -> Self {
-        Self::new_at(position_ned, p.sigma_a, p.sigma_gps_h, p.sigma_gps_v, p.sigma_baro)
+        let mut kf =
+            Self::new_at(position_ned, p.sigma_a, p.sigma_gps_h, p.sigma_gps_v, p.sigma_baro);
+        kf.baro_bias_rw = p.baro_bias_rw;
+        kf.terrain_sigma_per_sqrt_m = p.terrain_sigma_per_sqrt_m;
+        kf.p_cov[(IDX_BARO_BIAS, IDX_BARO_BIAS)] = p.baro_bias_init_sigma * p.baro_bias_init_sigma;
+        kf
     }
 
-    /// Current best estimate.
-    pub fn state(&self) -> [f32; KF_NX] {
+    /// Current best kinematic estimate [px, py, pz, vx, vy, vz].
+    pub fn state(&self) -> [f32; KF_NKIN] {
         [self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5]]
+    }
+
+    /// Estimated baro altitude error, m (positive: baro reads high).
+    pub fn baro_bias(&self) -> f32 {
+        self.x[IDX_BARO_BIAS]
+    }
+
+    /// Estimated height above the ground, m, and its 1σ.
+    pub fn height_above_ground(&self) -> (f32, f32) {
+        let (z, g) = (2, IDX_GROUND_D);
+        let var = self.p_cov[(g, g)] + self.p_cov[(z, z)] - 2.0 * self.p_cov[(g, z)];
+        (self.x[g] - self.x[z], libm::sqrtf(var.max(0.0)))
     }
 
     /// Altitude in the "positive-up" convention used by the altitude
@@ -209,6 +272,17 @@ impl PosKf {
         self.p_cov.fixed_view_mut::<3, 3>(3, 0).copy_from(&pvp_new);
         self.p_cov.fixed_view_mut::<3, 3>(3, 3).copy_from(&pvv_new);
 
+        // Cross terms with b and gd (identity in F): only the position
+        // rows change, Ppe' = Ppe + dt·Pve, and the transpose. Zero while
+        // b and gd are decoupled, so the 6-state result is unchanged.
+        for e in KF_NKIN..KF_NX {
+            for i in 0..3 {
+                let v = self.p_cov[(i, e)] + dt * self.p_cov[(i + 3, e)];
+                self.p_cov[(i, e)] = v;
+                self.p_cov[(e, i)] = v;
+            }
+        }
+
         // --- CWNA process noise ---
         //   Qpp = σ_a²·¼·dt⁴·I   Qpv = σ_a²·½·dt³·I
         //   Qvp = σ_a²·½·dt³·I   Qvv = σ_a²·    dt²·I
@@ -223,6 +297,12 @@ impl PosKf {
             self.p_cov[(i, i + 3)] += q_pv;
             self.p_cov[(i + 3, i)] += q_pv;
         }
+
+        let (b, g) = (IDX_BARO_BIAS, IDX_GROUND_D);
+        self.p_cov[(b, b)] += self.baro_bias_rw * self.baro_bias_rw * dt;
+        let travelled = libm::sqrtf(self.x[3] * self.x[3] + self.x[4] * self.x[4]) * dt;
+        let q_g = self.terrain_sigma_per_sqrt_m * self.terrain_sigma_per_sqrt_m * travelled;
+        self.p_cov[(g, g)] = (self.p_cov[(g, g)] + q_g).min(GROUND_VAR_MAX);
 
         self.symmetrise();
     }
@@ -351,48 +431,63 @@ impl PosKf {
 
     /// Barometer altitude measurement update.
     ///
-    /// `altitude_up` is metres above ground, positive up. Internally
-    /// converted to the NED z coordinate (pz = −altitude_up) for the
-    /// update equations.
+    /// `altitude_up` is the baro altitude relative to the reference
+    /// pressure, metres, positive up. Modelled as (-pz + b); written here
+    /// in the NED form -altitude_up = pz - b, which keeps the arithmetic
+    /// identical to the 6-state filter while b is frozen at 0.
     pub fn update_baro(&mut self, altitude_up: f32) {
-        // H picks pz (index 2). We model the measurement as z = −pz.
-        // Equivalently: redefine residual y = (-altitude_up) − pz.
-        let y_scalar = (-altitude_up) - self.x[2];
+        self.update_two_term(2, 1.0, IDX_BARO_BIAS, -1.0, -altitude_up, self.sigma_baro);
+    }
 
-        // S = P[2,2] + σ²
-        let s = self.p_cov[(2, 2)] + self.sigma_baro * self.sigma_baro;
+    /// Scalar update for a measurement z = ci*x[i] + cj*x[j] with 1σ
+    /// `sigma`. Returns the innovation and its variance (y, S), or None
+    /// if S is degenerate and the update was skipped.
+    fn update_two_term(
+        &mut self,
+        i: usize,
+        ci: f32,
+        j: usize,
+        cj: f32,
+        z: f32,
+        sigma: f32,
+    ) -> Option<(f32, f32)> {
+        let y = z - (ci * self.x[i] + cj * self.x[j]);
+
+        // P·H^T, and S = H·P·H^T + R.
+        let mut p_ht = SVector::<f32, KF_NX>::zeros();
+        for k in 0..KF_NX {
+            p_ht[k] = ci * self.p_cov[(k, i)] + cj * self.p_cov[(k, j)];
+        }
+        let s = ci * p_ht[i] + cj * p_ht[j] + sigma * sigma;
         if s.abs() < 1e-12 {
-            return;
+            return None;
         }
         let s_inv = 1.0 / s;
 
-        // K = P·H^T · S^-1  is column 2 of P scaled by s_inv.
+        // K = P·H^T · S^-1
         let mut k = SVector::<f32, KF_NX>::zeros();
-        for i in 0..KF_NX {
-            k[i] = self.p_cov[(i, 2)] * s_inv;
+        for r in 0..KF_NX {
+            k[r] = p_ht[r] * s_inv;
         }
 
         // x ← x + K·y
-        for i in 0..KF_NX {
-            self.x[i] += k[i] * y_scalar;
+        for r in 0..KF_NX {
+            self.x[r] += k[r] * y;
         }
 
-        // P ← P − K·H·P = P − K·(row 2 of P)
-        let row2: [f32; KF_NX] = [
-            self.p_cov[(2, 0)],
-            self.p_cov[(2, 1)],
-            self.p_cov[(2, 2)],
-            self.p_cov[(2, 3)],
-            self.p_cov[(2, 4)],
-            self.p_cov[(2, 5)],
-        ];
-        for i in 0..KF_NX {
-            for j in 0..KF_NX {
-                self.p_cov[(i, j)] -= k[i] * row2[j];
+        // P ← P − K·(H·P); H·P is the row combination ci*row_i + cj*row_j.
+        let mut h_p = [0.0f32; KF_NX];
+        for c in 0..KF_NX {
+            h_p[c] = ci * self.p_cov[(i, c)] + cj * self.p_cov[(j, c)];
+        }
+        for r in 0..KF_NX {
+            for c in 0..KF_NX {
+                self.p_cov[(r, c)] -= k[r] * h_p[c];
             }
         }
 
         self.symmetrise();
+        Some((y, s))
     }
 
     /// Force P to be symmetric after an update (combats f32 drift).
@@ -537,6 +632,45 @@ mod tests {
         assert!((kf.altitude_up() - 5.0).abs() < 0.3);
         assert!(kf.x[0].abs() < 0.01);
         assert!(kf.x[1].abs() < 0.01);
+    }
+
+    /// With the default zero baro-bias noise, b stays exactly 0 and the
+    /// ground state is untouched by baro and GPS.
+    #[test]
+    fn frozen_bias_stays_zero_and_ground_is_decoupled() {
+        let mut kf = PosKf::with_params([0.0, 0.0, -5.0], &PosKfParams::FIRMWARE);
+        for k in 0..500 {
+            kf.predict([0.1, 0.0, 0.0], 0.01);
+            kf.update_baro(5.7);
+            if k % 10 == 0 {
+                kf.update_gps([0.0, 0.0, -3.0]);
+            }
+        }
+        assert_eq!(kf.baro_bias(), 0.0);
+        assert_eq!(kf.x[IDX_GROUND_D], 0.0);
+        for i in 0..KF_NKIN {
+            assert_eq!(kf.p_cov[(i, IDX_BARO_BIAS)], 0.0);
+            assert_eq!(kf.p_cov[(i, IDX_GROUND_D)], 0.0);
+        }
+        // Moving horizontally loosens the ground estimate.
+        assert!(kf.p_cov[(IDX_GROUND_D, IDX_GROUND_D)] > 0.0);
+    }
+
+    /// Sign convention: a baro reading 1 m HIGH against an accurate
+    /// altitude reference gives b -> +1 and leaves altitude on truth.
+    #[test]
+    fn baro_reading_high_gives_positive_bias() {
+        let p = PosKfParams { baro_bias_rw: 0.01, baro_bias_init_sigma: 2.0, ..PosKfParams::FIRMWARE };
+        let mut kf = PosKf::with_params([0.0, 0.0, -10.0], &p);
+        for k in 0..20_000 {
+            kf.predict([0.0; 3], 0.01);
+            kf.update_baro(11.0);
+            if k % 10 == 0 {
+                kf.update_gps_scaled([0.0, 0.0, -10.0], 2.0, 0.5);
+            }
+        }
+        assert!((kf.baro_bias() - 1.0).abs() < 0.1, "b = {}", kf.baro_bias());
+        assert!((kf.altitude_up() - 10.0).abs() < 0.1, "alt = {}", kf.altitude_up());
     }
 
     /// Predict alone — constant horizontal accel for 1 s — should
