@@ -150,7 +150,9 @@ pub enum FlightMode {
     PosHold,
     /// Autonomous return to GPS home at a safe altitude. Triggered by switch.
     GpsHome,
-    /// Failsafe mode (RC lost, GPS home available): hover at home.
+    /// Failsafe mode (RC lost, GPS home latched and fixes current): level,
+    /// hold position for `RESCUE_HOLD_S` in case the link returns, then
+    /// fly the GPS-home sequence (climb, return, loiter, land).
     GpsRescue,
     /// Failsafe mode (RC lost, no GPS home, baro alive): closed-loop
     /// controlled descent. Level attitude, alt-hold target ramps down,
@@ -264,6 +266,12 @@ impl Default for GpsFreshness {
 
 /// Altitude to climb to during GPS rescue (metres, positive-up).
 pub const RESCUE_ALT_M: f32 = 50.0;
+
+/// RC-loss failsafe with GPS: seconds to hold position after levelling
+/// before returning home. Long enough for a brief link drop to recover
+/// without the aircraft leaving; the failsafe clears the moment RC
+/// returns, so the pilot gets control back at any stage.
+pub const RESCUE_HOLD_S: f32 = 5.0;
 
 /// Switch thresholds, microseconds. Named because an unlabelled 1500 in a
 /// failsafe ladder is the kind of thing that gets "tidied".
@@ -495,10 +503,16 @@ pub fn capture_targets(
                 nav.alt_ctrl.reset();
             }
             FlightMode::GpsRescue => {
-                // Hover in place (lock current position and altitude)
+                // Hold in place first (lock current position and
+                // altitude); nav_step starts the return after the hold.
                 nav.alt_target = est.altitude_up;
                 nav.pos_target = [est.position_ned[0], est.position_ned[1]];
                 nav.alt_ctrl.reset();
+                nav.rescue_hold_s = 0.0;
+                nav.rescue_returning = false;
+                nav.rescue_loiter_s = None;
+                nav.rescue_landing = false;
+                nav.touchdown_s = 0.0;
                 nav.rescue_stage = RescueStage::Level;
                 nav.rescue_level_s = 0.0;
                 nav.rescue_level_deadline_s = None;
@@ -600,6 +614,10 @@ pub struct NavState {
     pub current_thrust: f32,
     /// Seconds the touchdown conditions have held continuously.
     pub touchdown_s: f32,
+    /// GpsRescue: seconds held in place after levelling.
+    pub rescue_hold_s: f32,
+    /// GpsRescue: the hold has expired and the return home has begun.
+    pub rescue_returning: bool,
     pub alt_ctrl: AltitudeController,
     pub pos_ctrl: PositionController,
 }
@@ -618,6 +636,8 @@ impl NavState {
             rescue_level_deadline_s: None,
             current_thrust: hover_throttle,
             touchdown_s: 0.0,
+            rescue_hold_s: 0.0,
+            rescue_returning: false,
             alt_ctrl,
             pos_ctrl,
         }
@@ -644,6 +664,8 @@ pub enum NavEvent {
     FailsafeFloorReached,
     /// Land mode reached the disarm floor or detected touchdown.
     LandComplete,
+    /// GpsRescue hold expired: returning home.
+    RescueReturning,
 }
 
 /// What the mode logic produced this tick.
@@ -712,6 +734,56 @@ fn rescue_levelling(inp: &NavInputs, st: &mut NavState) -> (bool, Option<NavEven
     } else {
         (true, None)
     }
+}
+
+/// One tick of the return-home sequence: fly to the NED origin (home) at
+/// `st.alt_target`, loiter `RESCUE_LAND_TIMEOUT_S` inside the arrival
+/// radius, then land. Shared by GpsHome and the return stage of
+/// GpsRescue. Sets `st.current_thrust`; returns (roll, pitch, event,
+/// disarm).
+fn navigate_home(
+    inp: &NavInputs,
+    est: PosEstimate,
+    st: &mut NavState,
+) -> (f32, f32, Option<NavEvent>, bool) {
+    let dt = inp.dt;
+    let mut event = None;
+    let mut disarm = false;
+    let dist_home = libm::sqrtf(
+        est.position_ned[0] * est.position_ned[0] + est.position_ned[1] * est.position_ned[1],
+    );
+
+    // Auto-land sequence (completion is checked below, once this tick's
+    // thrust is known)
+    if st.rescue_landing {
+        st.alt_target -= landing_rate(&est, RESCUE_LAND_RATE_MPS) * dt;
+    } else if dist_home < RESCUE_ARRIVAL_RADIUS_M {
+        // Arrived -- start loiter timer
+        if st.rescue_loiter_s.is_none() {
+            event = Some(NavEvent::ArrivedAtHome);
+            st.rescue_loiter_s = Some(0.0);
+        }
+        if let Some(loiter_s) = st.rescue_loiter_s.as_mut() {
+            *loiter_s += dt;
+            if *loiter_s > RESCUE_LAND_TIMEOUT_S {
+                event = Some(NavEvent::LoiterTimeout);
+                st.rescue_landing = true;
+            }
+        }
+    }
+
+    let pos_out = st.pos_ctrl.update(
+        [est.position_ned[0], est.position_ned[1]],
+        [est.velocity_ned[0], est.velocity_ned[1]],
+        st.pos_target,
+        inp.yaw_rad,
+    );
+    st.current_thrust = st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
+    if st.rescue_landing && landing_complete(&est, st, inp.hover_throttle, dt, RESCUE_DISARM_ALT_M) {
+        event = Some(NavEvent::AutoLandComplete);
+        disarm = true;
+    }
+    (pos_out.roll_rad, pos_out.pitch_rad, event, disarm)
 }
 
 /// Descent rate for a landing path: `base`, slowed to the final rate once
@@ -874,7 +946,8 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
             desired_yaw_rad = yaw_ref;
         }
         FlightMode::GpsRescue => {
-            // Failsafe: level first, then hover in place.
+            // Failsafe: level first, hold in place for RESCUE_HOLD_S, then
+            // return home and land as GpsHome does.
             yaw_rate_dps = 0.0;
             desired_yaw_rad = yaw_ref;
             let (levelling, ev) = rescue_levelling(inp, st);
@@ -891,7 +964,27 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
                     st.current_thrust =
                         st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
                 }
+            } else if let Some(est) = inp.pos_est.filter(|e| e.home_latched && st.rescue_returning) {
+                let (r, p, ev, d) = navigate_home(inp, est, st);
+                desired_roll_rad = r;
+                desired_pitch_rad = p;
+                if ev.is_some() {
+                    event = ev;
+                }
+                disarm = d;
             } else if let Some(est) = inp.pos_est.filter(|e| e.home_latched) {
+                st.rescue_hold_s += dt;
+                if st.rescue_hold_s >= RESCUE_HOLD_S {
+                    // Start the return from the next tick: climb to the
+                    // rescue altitude (or hold if higher) and head home.
+                    st.rescue_returning = true;
+                    st.pos_target = [0.0, 0.0];
+                    st.alt_target = est.altitude_up.max(RESCUE_ALT_M);
+                    st.rescue_loiter_s = None;
+                    st.rescue_landing = false;
+                    st.touchdown_s = 0.0;
+                    event = Some(NavEvent::RescueReturning);
+                }
                 let pos_out = st.pos_ctrl.update(
                     [est.position_ned[0], est.position_ned[1]],
                     [est.velocity_ned[0], est.velocity_ned[1]],
@@ -924,46 +1017,13 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
                         st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
                 }
             } else if let Some(est) = inp.pos_est.filter(|e| e.home_latched) {
-                let dist_home = libm::sqrtf(
-                    est.position_ned[0] * est.position_ned[0]
-                        + est.position_ned[1] * est.position_ned[1],
-                );
-
-                // Auto-land sequence (completion is checked below, once
-                // this tick's thrust is known)
-                if st.rescue_landing {
-                    st.alt_target -= landing_rate(&est, RESCUE_LAND_RATE_MPS) * dt;
-                } else if dist_home < RESCUE_ARRIVAL_RADIUS_M {
-                    // Arrived -- start loiter timer
-                    if st.rescue_loiter_s.is_none() {
-                        event = Some(NavEvent::ArrivedAtHome);
-                        st.rescue_loiter_s = Some(0.0);
-                    }
-                    if let Some(loiter_s) = st.rescue_loiter_s.as_mut() {
-                        *loiter_s += dt;
-                        if *loiter_s > RESCUE_LAND_TIMEOUT_S {
-                            event = Some(NavEvent::LoiterTimeout);
-                            st.rescue_landing = true;
-                        }
-                    }
+                let (r, p, ev, d) = navigate_home(inp, est, st);
+                desired_roll_rad = r;
+                desired_pitch_rad = p;
+                if ev.is_some() {
+                    event = ev;
                 }
-
-                let pos_out = st.pos_ctrl.update(
-                    [est.position_ned[0], est.position_ned[1]],
-                    [est.velocity_ned[0], est.velocity_ned[1]],
-                    st.pos_target,
-                    inp.yaw_rad,
-                );
-                desired_roll_rad = pos_out.roll_rad;
-                desired_pitch_rad = pos_out.pitch_rad;
-                st.current_thrust =
-                    st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
-                if st.rescue_landing
-                    && landing_complete(&est, st, inp.hover_throttle, dt, RESCUE_DISARM_ALT_M)
-                {
-                    event = Some(NavEvent::AutoLandComplete);
-                    disarm = true;
-                }
+                disarm = d;
             } else {
                 desired_roll_rad = 0.0;
                 desired_pitch_rad = 0.0;
@@ -1953,6 +2013,95 @@ mod tests {
         );
         assert!(i > g * 1.4, "inverted deadline {i}s should exceed 100 deg's {g}s");
         assert!(g > RESCUE_LEVEL_FLOOR_S, "and never below the floor");
+    }
+
+    // ---- RC-loss rescue: hold, then return home ----
+
+    fn rescue_level_at(pos: [f32; 3]) -> (NavInputs, NavState) {
+        let (mut es, mut st) = (EntryState::new(), state());
+        let e = PosEstimate { position_ned: pos, altitude_up: -pos[2], ..est() };
+        note_mode_change(FlightMode::GpsRescue, &mut es);
+        capture_targets(FlightMode::GpsRescue, Some(e), true, &mut es, &mut st);
+        st.rescue_stage = RescueStage::Navigate; // already level
+        let mut inp = inputs(FlightMode::GpsRescue);
+        inp.pos_est = Some(e);
+        (inp, st)
+    }
+
+    /// The hover no longer lasts forever: after RESCUE_HOLD_S in place it
+    /// turns for home at the rescue altitude.
+    #[test]
+    fn rescue_holds_then_returns_home() {
+        let (inp, mut st) = rescue_level_at([-50.0, 20.0, -10.0]);
+        let mut ticks = 0;
+        let ev = loop {
+            let out = nav_step(&inp, &mut st);
+            ticks += 1;
+            if out.event.is_some() {
+                break out.event;
+            }
+            assert_eq!(st.pos_target, [-50.0, 20.0], "holds in place meanwhile");
+            assert!(ticks < 2 * (RESCUE_HOLD_S / DT) as usize, "never returned");
+        };
+        assert_eq!(ev, Some(NavEvent::RescueReturning));
+        let t = ticks as f32 * DT;
+        assert!((t - RESCUE_HOLD_S).abs() <= 2.0 * DT, "returned after {t} s");
+        assert_eq!(st.pos_target, [0.0, 0.0]);
+        assert_eq!(st.alt_target, RESCUE_ALT_M);
+        // Now flying the GPS-home sequence: 50 m south of home -> nose down.
+        let out = nav_step(&inp, &mut st);
+        assert!(out.desired_pitch_rad < 0.0);
+    }
+
+    /// Already above the rescue altitude: hold that height, do not descend.
+    #[test]
+    fn rescue_return_never_descends_to_the_rescue_altitude() {
+        let (inp, mut st) = rescue_level_at([-50.0, 0.0, -80.0]);
+        for _ in 0..=(RESCUE_HOLD_S / DT) as usize + 1 {
+            nav_step(&inp, &mut st);
+        }
+        assert!(st.rescue_returning);
+        assert_eq!(st.alt_target, 80.0);
+    }
+
+    /// At home the return loiters, lands and disarms, as GpsHome does.
+    #[test]
+    fn rescue_return_lands_and_disarms_at_home() {
+        let (mut inp, mut st) = rescue_level_at([0.0, 0.0, -10.0]);
+        st.rescue_returning = true;
+        st.pos_target = [0.0, 0.0];
+        let mut saw = [false; 2];
+        let mut disarmed = false;
+        for _ in 0..((RESCUE_LAND_TIMEOUT_S + 5.0) / DT) as usize {
+            let out = nav_step(&inp, &mut st);
+            match out.event {
+                Some(NavEvent::ArrivedAtHome) => saw[0] = true,
+                Some(NavEvent::LoiterTimeout) => {
+                    saw[1] = true;
+                    // On the ground at home: below the legacy floor.
+                    inp.pos_est = Some(PosEstimate { altitude_up: 0.5, ..inp.pos_est.unwrap() });
+                }
+                Some(NavEvent::AutoLandComplete) => {
+                    assert!(out.disarm);
+                    disarmed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw[0] && saw[1] && disarmed, "arrived={} loiter={} disarmed={disarmed}", saw[0], saw[1]);
+    }
+
+    /// Losing the link again after it came back restarts the hold.
+    #[test]
+    fn re_entering_rescue_restarts_the_hold() {
+        let (mut es, mut nav) = (EntryState::new(), state());
+        nav.rescue_hold_s = 4.0;
+        nav.rescue_returning = true;
+        note_mode_change(FlightMode::GpsRescue, &mut es);
+        capture_targets(FlightMode::GpsRescue, Some(est()), true, &mut es, &mut nav);
+        assert_eq!(nav.rescue_hold_s, 0.0);
+        assert!(!nav.rescue_returning);
     }
 
     /// Re-entering rescue restarts the stage, or a second rescue would skip

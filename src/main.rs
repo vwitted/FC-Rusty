@@ -3314,6 +3314,9 @@ async fn navigation_task() {
                         NavEvent::LandComplete => {
                             defmt::info!("Land: touchdown, disarming")
                         }
+                        NavEvent::RescueReturning => {
+                            defmt::warn!("Rescue: RC still lost after hold, returning home")
+                        }
                         NavEvent::RescueLevelled => {
                             defmt::info!("Rescue: attitude recovered, navigating")
                         }
