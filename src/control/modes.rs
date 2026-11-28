@@ -85,6 +85,49 @@ pub const FAILSAFE_LAND_DISARM_ALT_M: f32 = 0.3;
 /// Open-loop blind-descent throttle, as a fraction of hover.
 pub const FAILSAFE_BLIND_THROTTLE_FRAC: f32 = 0.9;
 
+// ---- Landing (Land mode, GPS-home auto-land, FailsafeLand) ----
+//
+// With a valid height above ground (PosEstimate::hagl_valid) every landing
+// path slows for the final metres and detects touchdown from height above
+// ground, vertical speed and thrust together. Without it, each path falls
+// back to its altitude-above-arm-point floor, which is only right when the
+// landing site is level with the take-off site.
+
+/// Land-mode descent rate above `LAND_SLOW_HAGL_M`, m/s.
+pub const LAND_DESCENT_RATE_MPS: f32 = 0.7;
+/// Descent rate below `LAND_SLOW_HAGL_M` (every landing path), m/s.
+pub const LAND_FINAL_RATE_MPS: f32 = 0.3;
+/// Height above ground below which the final rate applies, m.
+pub const LAND_SLOW_HAGL_M: f32 = 3.0;
+/// Touchdown: height above ground below this, m ...
+pub const LAND_TOUCHDOWN_HAGL_M: f32 = 0.3;
+/// ... and |vertical speed| below this, m/s ...
+pub const LAND_TOUCHDOWN_VZ_MPS: f32 = 0.2;
+/// ... and commanded thrust below this fraction of hover (the ground is
+/// carrying weight) ...
+pub const LAND_TOUCHDOWN_THRUST_FRAC: f32 = 0.8;
+/// ... continuously for this long, s.
+pub const LAND_TOUCHDOWN_HOLD_S: f32 = 0.5;
+/// Land mode with GPS brakes to below this ground speed before descending, m/s.
+pub const LAND_BRAKE_SPEED_MPS: f32 = 0.5;
+/// Land mode without a height above ground: disarm below this altitude
+/// above the arm point, m (as FailsafeLand).
+pub const LAND_DISARM_ALT_M: f32 = FAILSAFE_LAND_DISARM_ALT_M;
+/// AUX: Land switch threshold, microseconds.
+pub const LAND_SWITCH_ON_US: u16 = 1500;
+
+// ---- Soft floor (AltHold, PosHold) ----
+//
+// While height above ground is valid, the stick-commanded descent rate is
+// capped at max(SOFT_FLOOR_MIN_RATE_MPS, SOFT_FLOOR_RATE_PER_M * hagl).
+// The pilot keeps full authority otherwise and can still land; they cannot
+// drive into the ground at full rate. No valid height: no cap.
+
+/// Descent-rate cap per metre of height above ground, (m/s)/m.
+pub const SOFT_FLOOR_RATE_PER_M: f32 = 0.5;
+/// The cap never falls below this, so the aircraft can always be landed, m/s.
+pub const SOFT_FLOOR_MIN_RATE_MPS: f32 = 0.3;
+
 /// Active flight mode — determines how RC sticks, the position
 /// controller, and the altitude controller interact in the control
 /// loop. Selected by RC channel 5 (3-position mode switch), channel 6
@@ -113,6 +156,11 @@ pub enum FlightMode {
     /// Failsafe mode (RC lost, no altitude reference at all): open-loop
     /// blind descent. Level attitude, fixed throttle slightly below hover.
     FailsafeBlind,
+    /// Pilot-selected landing (Land switch). Brakes to a stop where GPS
+    /// allows, then descends automatically and disarms on touchdown.
+    /// Sticks still steer horizontally; throttle is ignored. Switching it
+    /// off aborts the landing.
+    Land,
 }
 
 /// Fused position / velocity estimate published by `pos_kf_task`.
@@ -335,6 +383,8 @@ pub struct ModeSelect {
     pub rescue_switch_us: u16,
     /// AUX: three-position mode switch, microseconds.
     pub mode_switch_us: u16,
+    /// AUX: Land switch, microseconds.
+    pub land_switch_us: u16,
 }
 
 /// Choose the flight mode. Pure, and the failsafe half of it is the ladder
@@ -355,6 +405,10 @@ pub fn select_mode(s: &ModeSelect) -> FlightMode {
         } else {
             FlightMode::FailsafeBlind
         }
+    } else if s.land_switch_us > LAND_SWITCH_ON_US && s.altitude_ready {
+        // Land outranks GPS home: the pilot asking to come down here is
+        // the more specific request.
+        FlightMode::Land
     } else if s.rescue_switch_us > RESCUE_SWITCH_ON_US && s.home_latched && s.gps_fresh {
         FlightMode::GpsHome
     } else if s.mode_switch_us > MODE_SWITCH_POSHOLD_US && s.altitude_ready && s.gps_fresh {
@@ -421,7 +475,7 @@ pub fn capture_targets(
     // AltHold + FailsafeLand need altitude; PosHold + GPS modes need NED.
     // FailsafeBlind needs nothing (open loop).
     let target_gate = match mode {
-        FlightMode::AltHold | FlightMode::FailsafeLand => altitude_ready,
+        FlightMode::AltHold | FlightMode::FailsafeLand | FlightMode::Land => altitude_ready,
         FlightMode::PosHold => altitude_ready, // best-effort horizontal w/o home
         FlightMode::GpsRescue | FlightMode::GpsHome => home_latched,
         FlightMode::Acro | FlightMode::FailsafeBlind => false,
@@ -456,6 +510,7 @@ pub fn capture_targets(
                 nav.pos_target = [0.0, 0.0]; // home is NED origin
                 nav.rescue_loiter_s = None;
                 nav.rescue_landing = false;
+                nav.touchdown_s = 0.0;
                 nav.alt_ctrl.reset();
                 nav.rescue_stage = RescueStage::Level;
                 nav.rescue_level_s = 0.0;
@@ -466,6 +521,14 @@ pub fn capture_targets(
                 // alt_target down at FAILSAFE_DESCENT_RATE_MPS.
                 nav.alt_target = est.altitude_up;
                 nav.alt_ctrl.reset();
+                nav.touchdown_s = 0.0;
+            }
+            FlightMode::Land => {
+                // Stop where we are, then descend from here.
+                nav.alt_target = est.altitude_up;
+                nav.pos_target = [est.position_ned[0], est.position_ned[1]];
+                nav.alt_ctrl.reset();
+                nav.touchdown_s = 0.0;
             }
             FlightMode::Acro | FlightMode::FailsafeBlind => {}
         }
@@ -532,6 +595,8 @@ pub struct NavState {
     /// leaves it untouched when no altitude estimate is available, so the
     /// previous value carries.
     pub current_thrust: f32,
+    /// Seconds the touchdown conditions have held continuously.
+    pub touchdown_s: f32,
     pub alt_ctrl: AltitudeController,
     pub pos_ctrl: PositionController,
 }
@@ -549,6 +614,7 @@ impl NavState {
             rescue_level_s: 0.0,
             rescue_level_deadline_s: None,
             current_thrust: hover_throttle,
+            touchdown_s: 0.0,
             alt_ctrl,
             pos_ctrl,
         }
@@ -573,6 +639,8 @@ pub enum NavEvent {
     LoiterTimeout,
     /// Failsafe descent reached the disarm floor.
     FailsafeFloorReached,
+    /// Land mode reached the disarm floor or detected touchdown.
+    LandComplete,
 }
 
 /// What the mode logic produced this tick.
@@ -643,6 +711,52 @@ fn rescue_levelling(inp: &NavInputs, st: &mut NavState) -> (bool, Option<NavEven
     }
 }
 
+/// Descent rate for a landing path: `base`, slowed to the final rate once
+/// a valid height above ground is under `LAND_SLOW_HAGL_M`.
+pub fn landing_rate(est: &PosEstimate, base: f32) -> f32 {
+    if est.hagl_valid && est.hagl_m < LAND_SLOW_HAGL_M {
+        LAND_FINAL_RATE_MPS.min(base)
+    } else {
+        base
+    }
+}
+
+/// Has a landing finished? With a valid height above ground: low, still,
+/// and the ground taking weight, continuously for `LAND_TOUCHDOWN_HOLD_S`.
+/// Without one: altitude above the arm point under `legacy_floor_m`.
+/// Call once per tick, after `st.current_thrust` is set.
+pub fn landing_complete(
+    est: &PosEstimate,
+    st: &mut NavState,
+    hover_throttle: f32,
+    dt: f32,
+    legacy_floor_m: f32,
+) -> bool {
+    if est.hagl_valid {
+        let down = est.hagl_m < LAND_TOUCHDOWN_HAGL_M
+            && libm::fabsf(est.vz_up) < LAND_TOUCHDOWN_VZ_MPS
+            && st.current_thrust < LAND_TOUCHDOWN_THRUST_FRAC * hover_throttle;
+        st.touchdown_s = if down { st.touchdown_s + dt } else { 0.0 };
+        st.touchdown_s >= LAND_TOUCHDOWN_HOLD_S
+    } else {
+        st.touchdown_s = 0.0;
+        est.altitude_up < legacy_floor_m
+    }
+}
+
+/// Soft floor: cap a stick-commanded vertical rate (m/s, positive up) so
+/// descent slows near the ground. Climb is never limited, and nothing is
+/// capped without a valid height above ground.
+pub fn soft_floor_rate(est: Option<PosEstimate>, rate: f32) -> f32 {
+    match est {
+        Some(e) if e.hagl_valid && rate < 0.0 => {
+            let cap = (SOFT_FLOOR_RATE_PER_M * e.hagl_m.max(0.0)).max(SOFT_FLOOR_MIN_RATE_MPS);
+            rate.max(-cap)
+        }
+        _ => rate,
+    }
+}
+
 pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
     const DEG2RAD: f32 = core::f32::consts::PI / 180.0;
     let dt = inp.dt;
@@ -704,7 +818,7 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
             // Throttle stick -> climb/descend rate -> alt target adjustment
             let thr_centered = inp.throttle_raw - 0.5; // -0.5..+0.5
             if libm::fabsf(thr_centered) > ALT_HOLD_DEADBAND {
-                let rate = thr_centered * 2.0 * ALT_HOLD_MAX_RATE_MPS;
+                let rate = soft_floor_rate(inp.pos_est, thr_centered * 2.0 * ALT_HOLD_MAX_RATE_MPS);
                 st.alt_target += rate * dt;
             }
             if let Some(est) = inp.pos_est.filter(|e| e.altitude_ready) {
@@ -735,7 +849,8 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
             // Throttle -> altitude target
             let thr_centered = inp.throttle_raw - 0.5;
             if libm::fabsf(thr_centered) > ALT_HOLD_DEADBAND {
-                st.alt_target += thr_centered * 2.0 * ALT_HOLD_MAX_RATE_MPS * dt;
+                let rate = soft_floor_rate(inp.pos_est, thr_centered * 2.0 * ALT_HOLD_MAX_RATE_MPS);
+                st.alt_target += rate * dt;
             }
             if let Some(est) = inp.pos_est.filter(|e| e.home_latched) {
                 let pos_out = st.pos_ctrl.update(
@@ -811,13 +926,10 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
                         + est.position_ned[1] * est.position_ned[1],
                 );
 
-                // Auto-land sequence
+                // Auto-land sequence (completion is checked below, once
+                // this tick's thrust is known)
                 if st.rescue_landing {
-                    st.alt_target -= RESCUE_LAND_RATE_MPS * dt;
-                    if est.altitude_up < RESCUE_DISARM_ALT_M {
-                        event = Some(NavEvent::AutoLandComplete);
-                        disarm = true;
-                    }
+                    st.alt_target -= landing_rate(&est, RESCUE_LAND_RATE_MPS) * dt;
                 } else if dist_home < RESCUE_ARRIVAL_RADIUS_M {
                     // Arrived -- start loiter timer
                     if st.rescue_loiter_s.is_none() {
@@ -843,6 +955,12 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
                 desired_pitch_rad = pos_out.pitch_rad;
                 st.current_thrust =
                     st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
+                if st.rescue_landing
+                    && landing_complete(&est, st, inp.hover_throttle, dt, RESCUE_DISARM_ALT_M)
+                {
+                    event = Some(NavEvent::AutoLandComplete);
+                    disarm = true;
+                }
             } else {
                 desired_roll_rad = 0.0;
                 desired_pitch_rad = 0.0;
@@ -857,17 +975,72 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
             desired_yaw_rad = yaw_ref;
             desired_roll_rad = 0.0;
             desired_pitch_rad = 0.0;
-            st.alt_target -= FAILSAFE_DESCENT_RATE_MPS * dt;
             if let Some(est) = inp.pos_est.filter(|e| e.altitude_ready) {
+                st.alt_target -= landing_rate(&est, FAILSAFE_DESCENT_RATE_MPS) * dt;
                 st.current_thrust =
                     st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
-                if est.altitude_up < FAILSAFE_LAND_DISARM_ALT_M {
+                if landing_complete(&est, st, inp.hover_throttle, dt, FAILSAFE_LAND_DISARM_ALT_M) {
                     event = Some(NavEvent::FailsafeFloorReached);
                     disarm = true;
                 }
             } else {
+                st.alt_target -= FAILSAFE_DESCENT_RATE_MPS * dt;
                 // Altitude went stale mid-descent -- blind throttle for this
                 // tick. Mode selection switches to FailsafeBlind next pass.
+                st.current_thrust = inp.hover_throttle * FAILSAFE_BLIND_THROTTLE_FRAC;
+            }
+        }
+        FlightMode::Land => {
+            yaw_rate_dps = inp.yaw_input * 200.0;
+            desired_yaw_rad = yaw_ref;
+            let gps_hold = inp.pos_est.map_or(false, |e| e.home_latched && e.gps_fresh);
+            if gps_hold {
+                // Sticks move the touchdown point, as in PosHold.
+                if libm::fabsf(inp.roll_input) > ALT_HOLD_DEADBAND
+                    || libm::fabsf(inp.pitch_input) > ALT_HOLD_DEADBAND
+                {
+                    let cos_yaw = libm::cosf(inp.yaw_rad);
+                    let sin_yaw = libm::sinf(inp.yaw_rad);
+                    st.pos_target[0] += (cos_yaw * inp.pitch_input - sin_yaw * inp.roll_input)
+                        * POS_HOLD_MAX_VEL_MPS
+                        * dt;
+                    st.pos_target[1] += (sin_yaw * inp.pitch_input + cos_yaw * inp.roll_input)
+                        * POS_HOLD_MAX_VEL_MPS
+                        * dt;
+                }
+                let est = inp.pos_est.unwrap_or_default();
+                let po = st.pos_ctrl.update(
+                    [est.position_ned[0], est.position_ned[1]],
+                    [est.velocity_ned[0], est.velocity_ned[1]],
+                    st.pos_target,
+                    inp.yaw_rad,
+                );
+                desired_roll_rad = po.roll_rad;
+                desired_pitch_rad = po.pitch_rad;
+            } else {
+                // No usable GPS: the pilot steers attitude, as in AltHold
+                // (negated pitch: see STICK CONVENTION in the header).
+                desired_roll_rad = inp.roll_input * inp.max_angle_deg * DEG2RAD;
+                desired_pitch_rad = -inp.pitch_input * inp.max_angle_deg * DEG2RAD;
+            }
+            if let Some(est) = inp.pos_est.filter(|e| e.altitude_ready) {
+                // Brake first where GPS allows; the throttle stick is ignored.
+                let hspeed = libm::sqrtf(
+                    est.velocity_ned[0] * est.velocity_ned[0]
+                        + est.velocity_ned[1] * est.velocity_ned[1],
+                );
+                if !gps_hold || hspeed < LAND_BRAKE_SPEED_MPS {
+                    st.alt_target -= landing_rate(&est, LAND_DESCENT_RATE_MPS) * dt;
+                }
+                st.current_thrust =
+                    st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
+                if landing_complete(&est, st, inp.hover_throttle, dt, LAND_DISARM_ALT_M) {
+                    event = Some(NavEvent::LandComplete);
+                    disarm = true;
+                }
+            } else {
+                // Altitude went stale: blind for this tick, as FailsafeLand;
+                // mode selection drops Land without altitude next pass.
                 st.current_thrust = inp.hover_throttle * FAILSAFE_BLIND_THROTTLE_FRAC;
             }
         }
@@ -1214,6 +1387,133 @@ mod tests {
         assert_eq!(out.event, Some(NavEvent::FailsafeFloorReached));
     }
 
+    // ---- Landing with height above ground ----
+
+    fn hagl(h: f32) -> PosEstimate {
+        PosEstimate { hagl_m: h, hagl_sigma_m: 0.1, hagl_valid: true, ..est() }
+    }
+
+    #[test]
+    fn land_switch_selects_land_and_outranks_gps_home() {
+        assert_eq!(select_mode(&ModeSelect { land_switch_us: 1900, ..sel() }), FlightMode::Land);
+        assert_eq!(
+            select_mode(&ModeSelect { land_switch_us: 1900, rescue_switch_us: 1900, ..sel() }),
+            FlightMode::Land
+        );
+        // The failsafe ladder still comes first, and Land needs altitude.
+        assert_eq!(
+            select_mode(&ModeSelect { land_switch_us: 1900, failsafe_active: true, ..sel() }),
+            FlightMode::GpsRescue
+        );
+        assert_eq!(
+            select_mode(&ModeSelect { land_switch_us: 1900, altitude_ready: false, ..sel() }),
+            FlightMode::Acro
+        );
+    }
+
+    #[test]
+    fn land_brakes_before_descending_with_gps() {
+        let mut st = state();
+        st.alt_target = 10.0;
+        let mut inp = inputs(FlightMode::Land);
+        inp.throttle_raw = 1.0; // ignored
+        inp.pos_est = Some(PosEstimate { velocity_ned: [2.0, 0.0, 0.0], ..est() });
+        nav_step(&inp, &mut st);
+        assert_eq!(st.alt_target, 10.0, "still moving: no descent yet");
+        inp.pos_est = Some(PosEstimate { velocity_ned: [0.2, 0.0, 0.0], ..est() });
+        nav_step(&inp, &mut st);
+        assert!((st.alt_target - (10.0 - LAND_DESCENT_RATE_MPS * DT)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn land_without_gps_descends_at_once_and_uses_the_altitude_floor() {
+        let mut st = state();
+        st.alt_target = 10.0;
+        let mut inp = inputs(FlightMode::Land);
+        inp.pos_est = Some(PosEstimate { home_latched: false, velocity_ned: [3.0, 0.0, 0.0], ..est() });
+        let out = nav_step(&inp, &mut st);
+        assert!(st.alt_target < 10.0);
+        assert!(!out.disarm);
+        inp.pos_est = Some(PosEstimate {
+            home_latched: false,
+            altitude_up: LAND_DISARM_ALT_M - 0.05,
+            ..est()
+        });
+        let out = nav_step(&inp, &mut st);
+        assert!(out.disarm);
+        assert_eq!(out.event, Some(NavEvent::LandComplete));
+    }
+
+    #[test]
+    fn landing_slows_for_the_final_metres() {
+        assert_eq!(landing_rate(&hagl(10.0), 0.7), 0.7);
+        assert_eq!(landing_rate(&hagl(2.0), 0.7), LAND_FINAL_RATE_MPS);
+        assert_eq!(landing_rate(&PosEstimate { hagl_valid: false, ..hagl(2.0) }, 0.7), 0.7);
+    }
+
+    /// Landing on ground 5 m above the take-off point: altitude never gets
+    /// under the legacy floor, so only height above ground can finish it.
+    #[test]
+    fn touchdown_on_higher_ground_needs_hold_time_and_low_thrust() {
+        let mut st = state();
+        let on_ground = PosEstimate { altitude_up: 5.0, vz_up: 0.0, ..hagl(0.1) };
+        st.current_thrust = 0.5 * HOVER;
+        let ticks = libm::roundf(LAND_TOUCHDOWN_HOLD_S / DT) as usize;
+        let mut n = 0;
+        while !landing_complete(&on_ground, &mut st, HOVER, DT, 0.3) {
+            n += 1;
+            assert!(n <= ticks + 1, "no touchdown after {n} ticks");
+        }
+        assert!(n + 1 >= ticks, "touchdown after only {} ticks", n + 1);
+
+        // Still carrying its own weight (thrust near hover): not landed.
+        let mut st = state();
+        st.current_thrust = HOVER;
+        for _ in 0..2 * ticks {
+            assert!(!landing_complete(&on_ground, &mut st, HOVER, DT, 0.3));
+        }
+        // Still descending: not landed, and the hold resets.
+        let mut st = state();
+        st.current_thrust = 0.5 * HOVER;
+        let moving = PosEstimate { vz_up: -0.5, ..on_ground };
+        for _ in 0..2 * ticks {
+            assert!(!landing_complete(&moving, &mut st, HOVER, DT, 0.3));
+        }
+    }
+
+    /// Landing 5 m BELOW the take-off point: altitude above the arm point
+    /// crosses the legacy floor while still 5 m up. With height above
+    /// ground valid, that must not disarm.
+    #[test]
+    fn lower_landing_site_does_not_disarm_in_the_air() {
+        let mut st = state();
+        st.current_thrust = HOVER;
+        let airborne = PosEstimate { altitude_up: 0.1, vz_up: -0.3, ..hagl(5.1) };
+        assert!(!landing_complete(&airborne, &mut st, HOVER, DT, 0.3));
+    }
+
+    #[test]
+    fn soft_floor_caps_descent_only_near_the_ground() {
+        let e = Some(hagl(2.0));
+        assert_eq!(soft_floor_rate(e, -2.0), -1.0); // 0.5/s * 2 m
+        assert_eq!(soft_floor_rate(Some(hagl(0.2)), -2.0), -SOFT_FLOOR_MIN_RATE_MPS);
+        assert_eq!(soft_floor_rate(Some(hagl(10.0)), -2.0), -2.0);
+        assert_eq!(soft_floor_rate(e, 2.0), 2.0, "climb is never capped");
+        assert_eq!(soft_floor_rate(Some(PosEstimate { hagl_valid: false, ..hagl(0.2) }), -2.0), -2.0);
+        assert_eq!(soft_floor_rate(None, -2.0), -2.0);
+    }
+
+    #[test]
+    fn althold_stick_descent_is_soft_floored() {
+        let mut st = state();
+        st.alt_target = 2.0;
+        let mut inp = inputs(FlightMode::AltHold);
+        inp.throttle_raw = 0.0; // full down: -2 m/s commanded
+        inp.pos_est = Some(PosEstimate { altitude_up: 2.0, ..hagl(1.0) });
+        nav_step(&inp, &mut st);
+        assert!((st.alt_target - (2.0 - SOFT_FLOOR_MIN_RATE_MPS.max(0.5) * DT)).abs() < 1e-6);
+    }
+
     /// Altitude going stale mid-descent must fall back to blind throttle
     /// rather than holding a stale closed-loop command.
     #[test]
@@ -1249,6 +1549,7 @@ mod tests {
             gps_fresh: true,
             rescue_switch_us: 1000,
             mode_switch_us: 1000,
+            land_switch_us: 1000,
         }
     }
 

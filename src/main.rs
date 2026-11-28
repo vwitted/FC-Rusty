@@ -3192,6 +3192,8 @@ async fn navigation_task() {
             gps_fresh,
             rescue_switch_us: RcChannels::to_us(last_rc.channels[6]),
             mode_switch_us: RcChannels::to_us(last_rc.channels[5]),
+            // ch9: Land (high = land here, low = abort).
+            land_switch_us: RcChannels::to_us(last_rc.channels[8]),
         });
 
         // ---- Magnetometer cal trigger (AUX4 = channel index 7) ----
@@ -3307,7 +3309,10 @@ async fn navigation_task() {
                             defmt::info!("GPS Home: loiter timeout, auto-landing")
                         }
                         NavEvent::FailsafeFloorReached => {
-                            defmt::info!("FailsafeLand: altitude floor reached, disarming")
+                            defmt::info!("FailsafeLand: touchdown, disarming")
+                        }
+                        NavEvent::LandComplete => {
+                            defmt::info!("Land: touchdown, disarming")
                         }
                         NavEvent::RescueLevelled => {
                             defmt::info!("Rescue: attitude recovered, navigating")
