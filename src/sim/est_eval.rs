@@ -48,7 +48,7 @@ use crate::control::mixer::{ControlDemand, Mixer, QUAD_X};
 use crate::control::mpc::{AttitudeMpc, MpcModel};
 use crate::control::pid::RatePidController;
 use crate::control::position::{PositionController, PositionGains};
-use crate::estimation::{gps_velocity_ned, PosKf, PosKfParams};
+use crate::estimation::{gps_velocity_ned, range_to_vertical, PosKf, PosKfParams, RangeFuse, RangeFusionParams};
 use crate::gps_accel::{compensate_specific_force_g, GpsAccelEstimator};
 use crate::imu_filter::{Biquad, ImuFilterParams};
 use crate::sim::degrade::{Degradation, Degrader};
@@ -123,6 +123,9 @@ pub struct EstParams {
     pub thrust_aid_sigma: f32,
     /// Also fuse thrust-axis aiding on VALID windows, at this σ. 0 = off.
     pub thrust_aid_always_sigma: f32,
+    /// Fuse rangefinder samples into the PosKF, as pos_kf_task does.
+    pub range_fusion: bool,
+    pub range: RangeFusionParams,
 }
 
 impl EstParams {
@@ -147,6 +150,8 @@ impl EstParams {
             r_k_gacc: 0.0,
             thrust_aid_sigma: crate::attitude_mekf::THRUST_AID_SIGMA,
             thrust_aid_always_sigma: crate::attitude_mekf::THRUST_AID_SIGMA_VALID,
+            range_fusion: true,
+            range: RangeFusionParams::FIRMWARE,
         }
     }
 }
@@ -275,6 +280,10 @@ pub struct EstRun {
     /// Rangefinder samples delivered: valid / no-return.
     pub range_valid: u64,
     pub range_noreturn: u64,
+    /// Of the valid samples: fused / gated out / ground re-seeds.
+    pub range_fused: u64,
+    pub range_rejected: u64,
+    pub range_reseeded: u64,
     /// Height-above-ground error (PosKF minus truth), scored only when the
     /// rangefinder is enabled.
     pub hagl_sq: f64,
@@ -460,6 +469,7 @@ pub fn run_traced(
         mekf.update_accel([0.0, 0.0, -1.0]);
     }
     let mut kf = PosKf::with_params([0.0, 0.0, -sc.start_alt], &p.poskf);
+    kf.set_range_live_s(p.range.live_s);
     let mut gps_accel = GpsAccelEstimator::new(p.gps_accel_tau_s);
     let mut pending_fix = None;
     let mut pending_baro = None;
@@ -694,6 +704,22 @@ pub fn run_traced(
                 match r {
                     Some(_) => out.range_valid += 1,
                     None => out.range_noreturn += 1,
+                }
+                if let (Some(slant), true) = (r, p.range_fusion) {
+                    // As pos_kf_task: downward boresight, MEKF attitude,
+                    // the driver's sigma, R inflated for latency.
+                    if let Some((v, c)) =
+                        range_to_vertical(slant, mekf.quaternion(), [0.0, 0.0, 1.0], p.range.max_tilt_deg)
+                    {
+                        let s_v = crate::drivers::ptgc12x::sigma_m(slant) * c;
+                        let lag = kf.vz_up() * p.range.latency_s;
+                        let sigma = libm::sqrtf(s_v * s_v + lag * lag);
+                        match kf.update_range(v, sigma, &p.range) {
+                            RangeFuse::Fused => out.range_fused += 1,
+                            RangeFuse::Rejected => out.range_rejected += 1,
+                            RangeFuse::Reseeded => out.range_reseeded += 1,
+                        }
+                    }
                 }
             }
             if p.lost_zero_vel_sigma > 0.0

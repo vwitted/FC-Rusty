@@ -98,9 +98,11 @@ impl PosKfParams {
         sigma_gps_v: 5.0,
         sigma_baro: 0.3,
         coast_sigma_a: 16.0,
-        baro_bias_rw: 0.0,
+        // Range fusion, ITERATIONS.md row 24. Only takes effect while
+        // ranges are fused (RangeFusionParams::live_s).
+        baro_bias_rw: 0.03,
         baro_bias_init_sigma: 0.0,
-        terrain_sigma_per_sqrt_m: 0.1,
+        terrain_sigma_per_sqrt_m: 0.15,
     };
 }
 
@@ -108,6 +110,73 @@ impl Default for PosKfParams {
     fn default() -> Self {
         Self::FIRMWARE
     }
+}
+
+/// Rangefinder fusion settings, shared by `pos_kf_task` and the host
+/// evaluation loop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RangeFusionParams {
+    /// Innovation gate, in innovation standard deviations.
+    pub gate_sigma: f32,
+    /// Consecutive gate failures that agree with each other (implied
+    /// ground within `reseed_agree_m`) before the ground estimate is
+    /// re-seeded from the range, treating the change as a terrain step.
+    pub reseed_count: u8,
+    pub reseed_agree_m: f32,
+    /// The baro error accrues process noise only while a range was fused
+    /// within this many seconds. Without a rangefinder the baro error
+    /// stays frozen.
+    pub live_s: f32,
+    /// Assumed measurement-to-delivery latency, s. R is inflated by
+    /// (vz * latency)^2 instead of delay-compensating the update.
+    pub latency_s: f32,
+    /// Ranges whose boresight is more than this far from vertical are not
+    /// fused, deg.
+    pub max_tilt_deg: f32,
+}
+
+impl RangeFusionParams {
+    pub const FIRMWARE: RangeFusionParams = RangeFusionParams {
+        gate_sigma: 5.0,
+        reseed_count: 3,
+        reseed_agree_m: 1.5,
+        live_s: 5.0,
+        latency_s: 0.25,
+        max_tilt_deg: 30.0,
+    };
+}
+
+/// Vertical height above ground from a slant range. `q_body_to_ned` is
+/// [w, x, y, z]; `boresight_body` is the unit boresight in the FRD body
+/// frame ([0, 0, 1] for a downward mount). Returns (vertical, cos of the
+/// boresight angle from vertical), or None beyond `max_tilt_deg`.
+pub fn range_to_vertical(
+    slant_m: f32,
+    q_body_to_ned: [f32; 4],
+    boresight_body: [f32; 3],
+    max_tilt_deg: f32,
+) -> Option<(f32, f32)> {
+    let [w, x, y, z] = q_body_to_ned;
+    let [bx, by, bz] = boresight_body;
+    // Down component of R(q)·b: third row of the rotation matrix.
+    let down = 2.0 * (x * z - w * y) * bx
+        + 2.0 * (y * z + w * x) * by
+        + (1.0 - 2.0 * (x * x + y * y)) * bz;
+    if down < libm::cosf(max_tilt_deg * core::f32::consts::PI / 180.0) {
+        return None;
+    }
+    Some((slant_m * down, down))
+}
+
+/// Outcome of one `PosKf::update_range` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeFuse {
+    Fused,
+    /// Outside the gate; ignored.
+    Rejected,
+    /// Outside the gate for `reseed_count` agreeing samples: the ground
+    /// estimate was re-seeded from the range.
+    Reseeded,
 }
 
 /// Linear position/velocity Kalman filter.
@@ -129,6 +198,13 @@ pub struct PosKf {
     baro_bias_rw: f32,
     /// Ground-height random walk per metre travelled, m/√m.
     terrain_sigma_per_sqrt_m: f32,
+    /// Seconds since a range was last fused (infinite before the first).
+    range_age_s: f32,
+    /// How long after a fused range the baro error keeps accruing noise.
+    range_live_s: f32,
+    /// Consecutive agreeing gate failures, and the ground they imply.
+    range_fail_run: u8,
+    range_fail_ground: f32,
 }
 
 impl PosKf {
@@ -169,6 +245,10 @@ impl PosKf {
             sigma_baro,
             baro_bias_rw: 0.0,
             terrain_sigma_per_sqrt_m: PosKfParams::FIRMWARE.terrain_sigma_per_sqrt_m,
+            range_age_s: f32::INFINITY,
+            range_live_s: RangeFusionParams::FIRMWARE.live_s,
+            range_fail_run: 0,
+            range_fail_ground: 0.0,
         }
     }
 
@@ -299,7 +379,14 @@ impl PosKf {
         }
 
         let (b, g) = (IDX_BARO_BIAS, IDX_GROUND_D);
-        self.p_cov[(b, b)] += self.baro_bias_rw * self.baro_bias_rw * dt;
+        // The baro error is only observable against a range (GPS height
+        // is too coarse to separate it from altitude usefully), so it
+        // loosens only while ranges are arriving. Without a rangefinder
+        // it stays frozen and the filter is the 6-state one.
+        if self.range_age_s < self.range_live_s {
+            self.p_cov[(b, b)] += self.baro_bias_rw * self.baro_bias_rw * dt;
+        }
+        self.range_age_s += dt;
         let travelled = libm::sqrtf(self.x[3] * self.x[3] + self.x[4] * self.x[4]) * dt;
         let q_g = self.terrain_sigma_per_sqrt_m * self.terrain_sigma_per_sqrt_m * travelled;
         self.p_cov[(g, g)] = (self.p_cov[(g, g)] + q_g).min(GROUND_VAR_MAX);
@@ -490,6 +577,60 @@ impl PosKf {
         Some((y, s))
     }
 
+    /// Set how long after a fused range the baro error keeps accruing
+    /// process noise (RangeFusionParams::live_s).
+    pub fn set_range_live_s(&mut self, live_s: f32) {
+        self.range_live_s = live_s;
+    }
+
+    /// Rangefinder update. `hagl_m` is the VERTICAL height of the vehicle
+    /// above the ground (after tilt correction, see `range_to_vertical`),
+    /// with 1σ `sigma_m`. Modelled as gd - pz.
+    ///
+    /// Innovations outside `gate_sigma` are ignored, so an isolated false
+    /// return moves nothing. After `reseed_count` consecutive failures
+    /// that imply the same ground (within `reseed_agree_m`), the ground
+    /// estimate is re-seeded from the range: a terrain step. A re-seed
+    /// never moves the kinematic states.
+    pub fn update_range(&mut self, hagl_m: f32, sigma_m: f32, p: &RangeFusionParams) -> RangeFuse {
+        let (z, g) = (2, IDX_GROUND_D);
+        let y = hagl_m - (self.x[g] - self.x[z]);
+        let s = self.p_cov[(g, g)] + self.p_cov[(z, z)] - 2.0 * self.p_cov[(g, z)] + sigma_m * sigma_m;
+        if y * y <= p.gate_sigma * p.gate_sigma * s {
+            self.range_fail_run = 0;
+            if self.update_two_term(g, 1.0, z, -1.0, hagl_m, sigma_m).is_some() {
+                self.range_age_s = 0.0;
+            }
+            return RangeFuse::Fused;
+        }
+
+        let implied = hagl_m + self.x[z];
+        if self.range_fail_run > 0 && (implied - self.range_fail_ground).abs() <= p.reseed_agree_m {
+            self.range_fail_run = self.range_fail_run.saturating_add(1);
+        } else {
+            self.range_fail_run = 1;
+        }
+        self.range_fail_ground = implied;
+        if self.range_fail_run < p.reseed_count {
+            return RangeFuse::Rejected;
+        }
+
+        // gd := pz + hagl, so cov(gd, ·) = cov(pz, ·) and
+        // var(gd) = var(pz) + σ².
+        self.range_fail_run = 0;
+        self.x[g] = implied;
+        for i in 0..KF_NX {
+            if i != g {
+                let c = self.p_cov[(z, i)];
+                self.p_cov[(g, i)] = c;
+                self.p_cov[(i, g)] = c;
+            }
+        }
+        self.p_cov[(g, g)] = self.p_cov[(z, z)] + sigma_m * sigma_m;
+        self.range_age_s = 0.0;
+        RangeFuse::Reseeded
+    }
+
     /// Force P to be symmetric after an update (combats f32 drift).
     fn symmetrise(&mut self) {
         for i in 0..KF_NX {
@@ -671,6 +812,112 @@ mod tests {
         }
         assert!((kf.baro_bias() - 1.0).abs() < 0.1, "b = {}", kf.baro_bias());
         assert!((kf.altitude_up() - 10.0).abs() < 0.1, "alt = {}", kf.altitude_up());
+    }
+
+    // ---- Rangefinder fusion ----
+
+    const RF: RangeFusionParams = RangeFusionParams::FIRMWARE;
+
+    /// Sign convention: 10 m up over ground 2 m up reads 8 m; the ground
+    /// estimate goes to gd = -2 (2 m above the origin, NED down) and the
+    /// altitude is unchanged.
+    #[test]
+    fn range_over_raised_ground_moves_ground_not_altitude() {
+        let mut kf = PosKf::with_params([0.0, 0.0, -10.0], &PosKfParams::FIRMWARE);
+        // Flown 40 m north first, so the ground is uncertain.
+        for _ in 0..400 {
+            kf.x[3] = 1.0;
+            kf.predict([0.0; 3], 0.1);
+            kf.x[0] = 0.0;
+            kf.update_baro(10.0);
+        }
+        for _ in 0..30 {
+            kf.predict([0.0; 3], 0.01);
+            kf.update_baro(10.0);
+            kf.update_range(8.0, 0.35, &RF);
+        }
+        assert!((kf.x[IDX_GROUND_D] + 2.0).abs() < 0.2, "gd = {}", kf.x[IDX_GROUND_D]);
+        assert!((kf.altitude_up() - 10.0).abs() < 0.1, "alt = {}", kf.altitude_up());
+        let (h, _) = kf.height_above_ground();
+        assert!((h - 8.0).abs() < 0.2, "hagl = {h}");
+    }
+
+    /// Baro reading 1 m high, range true, ground known: b -> +1.
+    #[test]
+    fn range_corrects_baro_error() {
+        let p = PosKfParams { baro_bias_rw: 0.05, ..PosKfParams::FIRMWARE };
+        let mut kf = PosKf::with_params([0.0, 0.0, -20.0], &p);
+        for k in 0..30_000 {
+            kf.predict([0.0; 3], 0.01);
+            kf.update_baro(21.0);
+            if k % 33 == 0 {
+                kf.update_range(20.0, 0.35, &RF);
+            }
+        }
+        assert!((kf.baro_bias() - 1.0).abs() < 0.1, "b = {}", kf.baro_bias());
+        assert!((kf.altitude_up() - 20.0).abs() < 0.1, "alt = {}", kf.altitude_up());
+    }
+
+    /// Without ranges the baro error accrues no noise, even with a
+    /// non-zero random walk configured.
+    #[test]
+    fn baro_error_frozen_without_ranges() {
+        let p = PosKfParams { baro_bias_rw: 0.05, ..PosKfParams::FIRMWARE };
+        let mut kf = PosKf::with_params([0.0, 0.0, -20.0], &p);
+        for _ in 0..1000 {
+            kf.predict([0.0; 3], 0.01);
+            kf.update_baro(21.0);
+        }
+        assert_eq!(kf.p_cov[(IDX_BARO_BIAS, IDX_BARO_BIAS)], 0.0);
+        assert_eq!(kf.baro_bias(), 0.0);
+    }
+
+    /// An isolated false return is ignored entirely.
+    #[test]
+    fn isolated_false_return_is_rejected() {
+        let mut kf = PosKf::with_params([0.0, 0.0, -20.0], &PosKfParams::FIRMWARE);
+        for _ in 0..20 {
+            kf.predict([0.0; 3], 0.01);
+            kf.update_range(20.0, 0.35, &RF);
+        }
+        let before = kf.x;
+        assert_eq!(kf.update_range(9.0, 0.35, &RF), RangeFuse::Rejected);
+        assert_eq!(kf.x, before);
+        assert_eq!(kf.update_range(20.0, 0.35, &RF), RangeFuse::Fused);
+    }
+
+    /// A terrain step re-seeds the ground after `reseed_count` agreeing
+    /// samples, without moving altitude.
+    #[test]
+    fn terrain_step_reseeds_ground_only() {
+        let mut kf = PosKf::with_params([0.0, 0.0, -25.0], &PosKfParams::FIRMWARE);
+        for _ in 0..20 {
+            kf.predict([0.0; 3], 0.01);
+            kf.update_range(25.0, 0.35, &RF);
+        }
+        let alt = kf.altitude_up();
+        assert_eq!(kf.update_range(19.0, 0.35, &RF), RangeFuse::Rejected);
+        assert_eq!(kf.update_range(19.1, 0.35, &RF), RangeFuse::Rejected);
+        assert_eq!(kf.update_range(18.9, 0.35, &RF), RangeFuse::Reseeded);
+        assert_eq!(kf.altitude_up(), alt);
+        assert!((kf.x[IDX_GROUND_D] + 6.1).abs() < 0.2, "gd = {}", kf.x[IDX_GROUND_D]);
+        assert_eq!(kf.update_range(19.0, 0.35, &RF), RangeFuse::Fused);
+    }
+
+    /// Tilt correction: level is identity; 20 deg roll scales by cos 20;
+    /// beyond the limit nothing is returned.
+    #[test]
+    fn range_tilt_correction() {
+        let down = [0.0, 0.0, 1.0];
+        let (v, c) = range_to_vertical(10.0, [1.0, 0.0, 0.0, 0.0], down, 30.0).unwrap();
+        assert!((v - 10.0).abs() < 1e-6 && (c - 1.0).abs() < 1e-6);
+        let h = 10.0f32.to_radians();
+        let q20 = [libm::cosf(h), libm::sinf(h), 0.0, 0.0]; // 20 deg roll
+        let (v, _) = range_to_vertical(10.0, q20, down, 30.0).unwrap();
+        assert!((v - 10.0 * libm::cosf(20.0f32.to_radians())).abs() < 1e-4, "v = {v}");
+        let h = 20.0f32.to_radians();
+        let q40 = [libm::cosf(h), 0.0, libm::sinf(h), 0.0]; // 40 deg pitch
+        assert!(range_to_vertical(10.0, q40, down, 30.0).is_none());
     }
 
     /// Predict alone — constant horizontal accel for 1 s — should

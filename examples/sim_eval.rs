@@ -171,6 +171,16 @@ fn apply_param(p: &mut EstParams, k: &str, v: &Val) -> bool {
         "est.clip_skip_update" => p.clip_skip_update = v.boolean(k),
         "est.clip_kf_coast" => p.clip_kf_coast = v.boolean(k),
         "poskf.coast_sigma_a" => p.poskf.coast_sigma_a = x(),
+        "poskf.baro_bias_rw" => p.poskf.baro_bias_rw = x(),
+        "poskf.baro_bias_init_sigma" => p.poskf.baro_bias_init_sigma = x(),
+        "poskf.terrain_sigma_per_sqrt_m" => p.poskf.terrain_sigma_per_sqrt_m = x(),
+        "est.range_fusion" => p.range_fusion = v.boolean(k),
+        "rangefuse.gate_sigma" => p.range.gate_sigma = x(),
+        "rangefuse.reseed_count" => p.range.reseed_count = x() as u8,
+        "rangefuse.reseed_agree_m" => p.range.reseed_agree_m = x(),
+        "rangefuse.live_s" => p.range.live_s = x(),
+        "rangefuse.latency_s" => p.range.latency_s = x(),
+        "rangefuse.max_tilt_deg" => p.range.max_tilt_deg = x(),
         "est.sigma_a_uncompensated" => p.sigma_a_uncompensated = x(),
         "est.lost_zero_vel_sigma" => p.lost_zero_vel_sigma = x(),
         "est.sf_invariant_check" => p.sf_invariant_check = v.boolean(k),
@@ -408,8 +418,9 @@ fn run_scenario(s: &Scenario, detail: bool) -> Score {
             if s.sc.range.enabled() {
                 let hagl_rms = (r.hagl_sq / r.hagl_samples.max(1) as f64).sqrt();
                 eprintln!(
-                    "{:<22} seed {seed}: range valid/noreturn={}/{} hagl_rms={:.3}m hagl_max={:.2}m",
-                    s.name, r.range_valid, r.range_noreturn, hagl_rms, r.hagl_err_max_m,
+                    "{:<22} seed {seed}: range valid/noreturn={}/{} fused/rejected/reseeded={}/{}/{} hagl_rms={:.3}m hagl_max={:.2}m",
+                    s.name, r.range_valid, r.range_noreturn, r.range_fused, r.range_rejected,
+                    r.range_reseeded, hagl_rms, r.hagl_err_max_m,
                 );
             }
         }
