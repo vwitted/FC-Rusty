@@ -2246,7 +2246,7 @@ async fn pos_kf_task() {
     let mut ticker = Ticker::every(Duration::from_millis(PERIOD_MS));
     let mut last_report = Instant::now();
 
-    defmt::info!("PosKF task started (100 Hz predict; baro + GPS fusion)");
+    defmt::info!("PosKF task started (100 Hz predict; baro + GPS + rangefinder fusion)");
 
     loop {
         ticker.next().await;

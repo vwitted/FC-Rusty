@@ -28,7 +28,7 @@ stability and authority of the inner loop. See `PROJECT_STATUS.md`
 for the full state snapshot.
 
 Control cascade: Position PD (5 Hz) → Attitude MPC (100 Hz) →
-Rate PID (8 kHz) → DShot. PosKF 6-state (GPS + baro + IMU predict)
+Rate PID (8 kHz) → DShot. PosKF 8-state (GPS + baro + rangefinder + IMU predict)
 at 100 Hz; MEKF attitude at 8 kHz.
 
 ---
@@ -105,10 +105,11 @@ see TUNING_DETAILS.md for information when pertinant to the task.
 
 - `src/main.rs` — Embassy task spawning, control loop, arming logic.
 - `src/control/` — PID, MPC, altitude, position, mixer, arming FSM.
-- `src/estimation.rs` — 6-state PosKF.
+- `src/estimation.rs` — PosKF: position, velocity, baro error, ground height.
 - `src/attitude_mekf.rs` — quaternion MEKF (gyro-bias state).
 - `src/drivers/` — ICM-42688P, DPS310, CRSF, NMEA, WT901B (fallback),
-  DShot. Magnetometers: `lis2mdl.rs`, `qmc5883l.rs`, `hmc5883l.rs`,
+  DShot, PTGC-12X rangefinder (`ptgc12x.rs`; `range.rs` is the published
+  sample). Magnetometers: `lis2mdl.rs`, `qmc5883l.rs`, `hmc5883l.rs`,
   `ist8310.rs` share `mag.rs`; the SE100 GPS has carried all three of the
   latter across revisions (V2 = IST8310) and they differ in address,
   register map, axis order, endianness and handedness, so `Compass::probe`

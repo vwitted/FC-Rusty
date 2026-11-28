@@ -113,8 +113,11 @@ pub const LAND_BRAKE_SPEED_MPS: f32 = 0.5;
 /// Land mode without a height above ground: disarm below this altitude
 /// above the arm point, m (as FailsafeLand).
 pub const LAND_DISARM_ALT_M: f32 = FAILSAFE_LAND_DISARM_ALT_M;
-/// AUX: Land switch threshold, microseconds.
-pub const LAND_SWITCH_ON_US: u16 = 1500;
+/// AUX: Land switch threshold, microseconds. Well above centre: an
+/// unmapped CRSF channel sits at 992 = 1500 us, and two counts of jitter
+/// would cross a 1500 threshold, selecting Land (which disarms at once on
+/// the ground through the altitude floor).
+pub const LAND_SWITCH_ON_US: u16 = 1700;
 
 // ---- Soft floor (AltHold, PosHold) ----
 //
@@ -1391,6 +1394,19 @@ mod tests {
 
     fn hagl(h: f32) -> PosEstimate {
         PosEstimate { hagl_m: h, hagl_sigma_m: 0.1, hagl_valid: true, ..est() }
+    }
+
+    #[test]
+    fn centred_or_unmapped_land_channel_does_not_select_land() {
+        // crsf::RcChannels::to_us maps an unmapped channel (992) to 1500 us;
+        // allow generous jitter either side of centre.
+        for us in [988u16, 1500, 1501, 1550, 1650] {
+            assert_ne!(
+                select_mode(&ModeSelect { land_switch_us: us, ..sel() }),
+                FlightMode::Land,
+                "{us} us"
+            );
+        }
     }
 
     #[test]

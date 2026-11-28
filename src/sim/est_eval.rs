@@ -20,7 +20,8 @@
 //                      rotates with the MEKF's OWN attitude, as main.rs does
 //   pos_kf_task        100 Hz: gps_accel.tick, predict on R(q_mekf)*f + g,
 //                      GPS position + velocity (10 Hz; velocity through the
-//                      same low-speed deadband), baro (25 Hz)
+//                      same low-speed deadband), baro (25 Hz), rangefinder
+//                      (scenario rate; tilt-corrected with the MEKF)
 //   control            altitude and position loops close on the PosKF; the
 //                      MPC and the rate PID close on the MEKF and on
 //                      bias-corrected filtered gyro
