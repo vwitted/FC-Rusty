@@ -12,7 +12,7 @@
 //   UART4   TX=PD1   RX=PD0    → T4/R4, DisplayPort/VTX (SERIAL4, free)
 //   UART5   RX=PB5              → R5 pad, CRSF receiver (SERIAL5, 416666)
 //   USART6  TX=PC6              → T6 pad, defmt logger (SERIAL6, 115200)
-//   UART7   (available)         → T7/R7 pads, user/GP (SERIAL7, free)
+//   UART7   TX=PE8   RX=PE7    → T7/R7 pads, PTGC-12X rangefinder (SERIAL7, 115200)
 //   UART8   (available)         → T8/R8 pads, user/GP (SERIAL8, free)
 //
 // The onboard dual ICM-42688P sensors are used as the IMU:
@@ -78,6 +78,7 @@ mod drivers {
     pub mod nmea;
     pub mod ubx;
     pub mod gps_adapt;
+    pub mod ptgc12x;
     pub mod wt901b;
 }
 mod control {
@@ -188,6 +189,7 @@ const DSHOT_BIDIR: bool = true;
 bind_interrupts!(struct Irqs {
     USART1 => usart::InterruptHandler<peripherals::USART1>;
     UART5 => usart::InterruptHandler<peripherals::UART5>;
+    UART7 => usart::InterruptHandler<peripherals::UART7>;
 });
 
 // ---- Shared state between tasks ----
@@ -261,6 +263,13 @@ static GPS_DATA_FOR_KF: Signal<CriticalSectionRawMutex, GpsData> = Signal::new()
 /// Latest baro sample (pressure_pa + temperature_c) from the baro task.
 /// Consumed by `pos_kf_task` to drive the position-KF `update_baro`.
 static BARO_DATA: Signal<CriticalSectionRawMutex, BaroSample> = Signal::new();
+
+/// Latest valid PTGC-12X range (slant range along the boresight, with
+/// receive timestamp) from `rangefinder_task`. Only STA == 1 readings are
+/// published. No consumer yet: how it is fused alongside the baro is
+/// undecided.
+static RANGE_DATA: Signal<CriticalSectionRawMutex, drivers::ptgc12x::RangeSample> =
+    Signal::new();
 
 /// Latest LIS2MDL magnetometer sample (body-frame, oriented). Signalled
 /// by the baro task at 100 Hz (the chip's continuous-mode ODR — the
@@ -733,6 +742,29 @@ async fn main(spawner: Spawner) {
     let (gps_tx, gps_rx) = gps_uart.split();
     spawner.spawn(gps_task(gps_tx, gps_rx)).unwrap();
     defmt::info!("GPS task spawned (probing for UBX, NMEA fallback)");
+
+    // ---- PTGC-12X laser rangefinder on UART7 (T7=PE8, R7=PE7) ----
+    // Optional hardware. Presence is detected inside the task, so an
+    // absent module costs no boot time. RX is pulled up so an unwired
+    // R7 pad idles high instead of floating into framing errors.
+    let lrf_uart_config = {
+        let mut c = usart::Config::default();
+        c.baudrate = drivers::ptgc12x::BAUD;
+        c.rx_pull = embassy_stm32::gpio::Pull::Up;
+        c
+    };
+    let lrf_uart = Uart::new(
+        p.UART7,
+        p.PE7, // RX (R7 pad) <- module TXD (pin 4)
+        p.PE8, // TX (T7 pad) -> module RXD (pin 5)
+        Irqs,
+        p.DMA1_CH3, // TX DMA
+        p.DMA1_CH2, // RX DMA
+        lrf_uart_config,
+    )
+    .unwrap();
+    let (lrf_tx, lrf_rx) = lrf_uart.split();
+    spawner.spawn(rangefinder_task(lrf_tx, lrf_rx)).unwrap();
 
     // DShot ESC outputs, bit-banged on PA0..PA3 (M1..M4). TIM1 is a pacer
     // only — it drives no pin; DMA2_CH2 writes BSRR words to GPIOA at each
@@ -1251,6 +1283,155 @@ async fn gps_task(
             Err(e) => {
                 defmt::warn!("GPS UART error: {:?}", e);
                 embassy_time::Timer::after(Duration::from_millis(1)).await;
+            }
+        }
+    }
+}
+
+// ---- PTGC-12X Rangefinder Task ----
+// Requests continuous mode, publishes each valid range to RANGE_DATA with
+// its receive time, and logs only link transitions (see
+// `drivers::ptgc12x::LinkEvent`). While nothing is arriving, continuous
+// mode is re-requested every LRF_RETRY_MS: the module powers up idle, so
+// a module that boots after the FC, or is power-cycled, would otherwise
+// stay silent. A self-test frame means the module has just booted, so
+// the request is re-sent at once.
+//
+// Reads use a timeout because `read_until_idle` never returns on a dead
+// line, and silence must still be detected. A timeout that lands
+// mid-burst drops that burst; at 2-3 frames/s with 250 ms windows this
+// costs at most an occasional frame.
+
+const LRF_RETRY_MS: u64 = 2_000;
+const LRF_READ_WINDOW_MS: u64 = 250;
+
+#[embassy_executor::task]
+async fn rangefinder_task(
+    mut tx: UartTx<'static, embassy_stm32::mode::Async>,
+    mut rx: UartRx<'static, embassy_stm32::mode::Async>,
+) {
+    use drivers::ptgc12x::{self as lrf, LinkEvent, LinkMonitor, Parser, RangeSample};
+    use embassy_time::{with_timeout, Timer};
+
+    let mut parser = Parser::new(false);
+    let mut mon = LinkMonitor::new(Instant::now().as_millis());
+    let mut buf = [0u8; 32];
+
+    // Line activity since the last good frame. Reported with silence
+    // events: zero bytes points at wiring/power/ENABLE, bytes with
+    // errors or bad checksums point at baud rate or signal integrity.
+    let mut bytes_since: u32 = 0;
+    let mut uart_errs_since: u32 = 0;
+    let mut ck_errs_at_last_frame: u32 = 0;
+
+    let mut last_request: Option<Instant> = None;
+    let mut request_now = true;
+
+    defmt::info!("Rangefinder task started (PTGC-12X on UART7, {} baud)", lrf::BAUD);
+
+    loop {
+        let retry_due = last_request
+            .map_or(true, |t| Instant::now() - t >= Duration::from_millis(LRF_RETRY_MS));
+        if request_now || (mon.is_quiet() && retry_due) {
+            if let Err(e) = tx.write(&lrf::encode_simple(lrf::cmd::CONTINUOUS)).await {
+                defmt::warn!("Rangefinder: TX error {:?}", e);
+            }
+            last_request = Some(Instant::now());
+            request_now = false;
+        }
+
+        match with_timeout(
+            Duration::from_millis(LRF_READ_WINDOW_MS),
+            rx.read_until_idle(&mut buf),
+        )
+        .await
+        {
+            Ok(Ok(n)) => {
+                // One timestamp per burst: the burst ended just before
+                // idle-line detection returned it.
+                let t = Instant::now();
+                bytes_since = bytes_since.saturating_add(n as u32);
+                for &byte in &buf[..n] {
+                    let Some(f) = parser.push(byte) else { continue };
+                    if let Some(dm) = f.valid_range_dm() {
+                        RANGE_DATA.signal(RangeSample { range_m: f32::from(dm) * 0.1, t });
+                    }
+                    if let Some(ev) = mon.on_frame(t.as_millis(), &f) {
+                        match ev {
+                            LinkEvent::FirstContact { valid: true } => {
+                                defmt::info!(
+                                    "Rangefinder: detected on UART7, range valid ({} m)",
+                                    f32::from(f.payload_u16()) * 0.1
+                                )
+                            }
+                            LinkEvent::FirstContact { valid: false } => defmt::info!(
+                                "Rangefinder: detected on UART7, no range available (STA={=u8})",
+                                f.sta()
+                            ),
+                            LinkEvent::TargetAcquired { range_dm } => defmt::info!(
+                                "Rangefinder: range valid ({} m)",
+                                f32::from(range_dm) * 0.1
+                            ),
+                            LinkEvent::TargetLost { sta } => defmt::info!(
+                                "Rangefinder: no range available (STA={=u8})",
+                                sta
+                            ),
+                            LinkEvent::Resumed { gap_ms, valid } => defmt::info!(
+                                "Rangefinder: frames resumed after {} ms silence ({})",
+                                gap_ms,
+                                if valid { "range valid" } else { "no range available" }
+                            ),
+                            LinkEvent::SelfTest { ok, code } => {
+                                if ok {
+                                    defmt::info!("Rangefinder: power-on self-test passed");
+                                } else {
+                                    defmt::warn!(
+                                        "Rangefinder: power-on self-test FAILED (code {=u8:#04x})",
+                                        code
+                                    );
+                                }
+                                // Idle after boot: ask for the stream again.
+                                request_now = true;
+                            }
+                            // Only produced by on_tick.
+                            LinkEvent::NotDetected | LinkEvent::SilenceStarted { .. } => {}
+                        }
+                    }
+                    bytes_since = 0;
+                    uart_errs_since = 0;
+                    ck_errs_at_last_frame = parser.checksum_errors;
+                }
+            }
+            Ok(Err(_)) => {
+                // Framing/noise/overrun. Counted, not logged per event:
+                // a disturbed line would flood defmt. The next read
+                // re-arms DMA and clears the flag.
+                uart_errs_since = uart_errs_since.saturating_add(1);
+                Timer::after(Duration::from_millis(5)).await;
+            }
+            Err(_) => {} // read window elapsed with nothing received
+        }
+
+        if let Some(ev) = mon.on_tick(Instant::now().as_millis()) {
+            let ck = parser.checksum_errors.wrapping_sub(ck_errs_at_last_frame);
+            match ev {
+                LinkEvent::NotDetected => defmt::info!(
+                    "Rangefinder: not detected on UART7 ({} bytes, {} UART errors, {} bad checksums in {} ms); retrying every {} ms",
+                    bytes_since,
+                    uart_errs_since,
+                    ck,
+                    lrf::SILENCE_MS,
+                    LRF_RETRY_MS
+                ),
+                LinkEvent::SilenceStarted { last_ms } => defmt::warn!(
+                    "Rangefinder: no frames for {} ms (last at t={} ms; since then {} bytes, {} UART errors, {} bad checksums)",
+                    lrf::SILENCE_MS,
+                    last_ms,
+                    bytes_since,
+                    uart_errs_since,
+                    ck
+                ),
+                _ => {}
             }
         }
     }

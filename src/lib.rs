@@ -67,6 +67,8 @@ pub mod drivers {
     // The UBX parser is pure too, and the M8030 on the SE100 speaks it.
     pub mod ubx;
     pub mod gps_adapt;
+    // PTGC-12X rangefinder: protocol and link-state tracking are pure.
+    pub mod ptgc12x;
 }
 
 pub mod estimation;
