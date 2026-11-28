@@ -29,7 +29,7 @@ d`).
 | USB-C                  | DFU flashing                      | ✅ verified — no SWD on this board             |
 | UART4 (PD1/PD0)        | DisplayPort / VTX (T4/R4)         | ⚪ not wired                                   |
 | USART3                 | ESC telemetry (T3/R3)             | ⚪ not wired                                   |
-| UART7 (PE8 TX / PE7 RX) | PTGC-12X laser rangefinder (T7/R7, 115200) | 🟡 2026-11-28: driver + task in firmware, host-tested; not wired. Publishes `RANGE_DATA` (slant range, receive time); no estimator consumer yet. Module needs its own 3.3 V supply (≤1.5 W) and ENABLE to GND. |
+| UART7 (PE8 TX / PE7 RX) | PTGC-12X laser rangefinder (T7/R7, 115200) | 🟡 2026-11-28: driver + task in firmware, host-tested; not wired. Publishes `RANGE_DATA` (`drivers::range::RangeSample`: source, valid/no-return, slant range, 1σ, receive time, age, seq); no estimator consumer yet. Module needs its own 3.3 V supply (≤1.5 W) and ENABLE to GND. |
 | UART8 (PE1 TX / PE0 RX) | General purpose (T8/R8)          | ⚪ available                                   |
 | SPI2 (PB13/14/15) + PB12 | AT7456E OSD (MAX7456-compatible) | ⚪ no driver yet                               |
 

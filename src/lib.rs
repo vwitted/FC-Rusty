@@ -69,6 +69,8 @@ pub mod drivers {
     pub mod gps_adapt;
     // PTGC-12X rangefinder: protocol and link-state tracking are pure.
     pub mod ptgc12x;
+    // Source-agnostic range reading published to the estimator.
+    pub mod range;
 }
 
 pub mod estimation;

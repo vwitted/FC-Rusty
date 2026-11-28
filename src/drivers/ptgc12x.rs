@@ -264,16 +264,32 @@ impl LinkMonitor {
     }
 }
 
-// ---- Firmware-side sample type ----
+// ---- Conversion to the published reading ----
 
-/// One valid range reading, published to the estimator side.
-#[cfg(feature = "firmware")]
-#[derive(Debug, Clone, Copy, defmt::Format)]
-pub struct RangeSample {
-    /// Slant range along the boresight, metres (0.1 m resolution).
-    pub range_m: f32,
-    /// When the frame was received (not when the module measured it).
-    pub t: embassy_time::Instant,
+/// 1-sigma range uncertainty, metres, for a reading at `range_m`.
+///
+/// The datasheet gives an accuracy bound of +/-0.7 m for d <= 100 m and
+/// +/-(0.7 + 0.004 d) m beyond (building target; the step at 100 m is in
+/// the datasheet). It does not state the confidence level; the bound is
+/// taken as 2 sigma until flight logs give a measured figure.
+pub fn sigma_m(range_m: f32) -> f32 {
+    let bound = if range_m <= 100.0 { 0.7 } else { 0.7 + 0.004 * range_m };
+    bound / 2.0
+}
+
+/// The published reading for a range reply, or `None` for any other frame.
+pub fn reading(f: &Frame) -> Option<super::range::RangeReading> {
+    use super::range::RangeReading;
+    if f.cmd != cmd::SINGLE && f.cmd != cmd::CONTINUOUS {
+        return None;
+    }
+    Some(match f.valid_range_dm() {
+        Some(dm) => {
+            let range_m = f32::from(dm) * 0.1;
+            RangeReading::Valid { range_m, sigma_m: sigma_m(range_m) }
+        }
+        None => RangeReading::NoReturn,
+    })
 }
 
 #[cfg(test)]
@@ -341,6 +357,29 @@ mod tests {
         // A successful stop acknowledgement also carries STA = 1.
         assert_eq!(frame(cmd::STOP, [1, 0xFF, 0xFF, 0xFF]).valid_range_dm(), None);
         assert_eq!(frame(cmd::SELF_TEST, [1, 0, 0, 0]).valid_range_dm(), None);
+    }
+
+    #[test]
+    fn sigma_follows_datasheet_bound_as_two_sigma() {
+        assert_eq!(sigma_m(5.0), 0.35);
+        assert_eq!(sigma_m(100.0), 0.35);
+        assert!((sigma_m(500.0) - 1.35).abs() < 1e-6); // (0.7 + 2.0) / 2
+        assert!((sigma_m(1200.0) - 2.75).abs() < 1e-6); // (0.7 + 4.8) / 2
+    }
+
+    #[test]
+    fn reading_maps_range_replies_only() {
+        use crate::drivers::range::RangeReading;
+        match reading(&frame(cmd::CONTINUOUS, [1, 0xFF, 0x04, 0xD2])) {
+            Some(RangeReading::Valid { range_m, sigma_m }) => {
+                assert!((range_m - 123.4).abs() < 1e-4);
+                assert!((sigma_m - (0.7 + 0.004 * 123.4) / 2.0).abs() < 1e-5);
+            }
+            other => panic!("expected Valid, got {:?}", other),
+        }
+        assert_eq!(reading(&frame(cmd::SINGLE, [0, 0xFF, 0, 0])), Some(RangeReading::NoReturn));
+        assert_eq!(reading(&frame(cmd::STOP, [1, 0xFF, 0xFF, 0xFF])), None);
+        assert_eq!(reading(&frame(cmd::SELF_TEST, [1, 0, 0, 0])), None);
     }
 
     // ---- Link monitor ----

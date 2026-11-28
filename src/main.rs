@@ -79,6 +79,7 @@ mod drivers {
     pub mod ubx;
     pub mod gps_adapt;
     pub mod ptgc12x;
+    pub mod range;
     pub mod wt901b;
 }
 mod control {
@@ -264,11 +265,10 @@ static GPS_DATA_FOR_KF: Signal<CriticalSectionRawMutex, GpsData> = Signal::new()
 /// Consumed by `pos_kf_task` to drive the position-KF `update_baro`.
 static BARO_DATA: Signal<CriticalSectionRawMutex, BaroSample> = Signal::new();
 
-/// Latest valid PTGC-12X range (slant range along the boresight, with
-/// receive timestamp) from `rangefinder_task`. Only STA == 1 readings are
-/// published. No consumer yet: how it is fused alongside the baro is
-/// undecided.
-static RANGE_DATA: Signal<CriticalSectionRawMutex, drivers::ptgc12x::RangeSample> =
+/// Latest range measurement (see `drivers::range`) from `rangefinder_task`,
+/// valid or no-return. No consumer yet; the estimator integration (baro
+/// bias and terrain states) is the next step.
+static RANGE_DATA: Signal<CriticalSectionRawMutex, drivers::range::RangeSample> =
     Signal::new();
 
 /// Latest LIS2MDL magnetometer sample (body-frame, oriented). Signalled
@@ -1289,7 +1289,8 @@ async fn gps_task(
 }
 
 // ---- PTGC-12X Rangefinder Task ----
-// Requests continuous mode, publishes each valid range to RANGE_DATA with
+// Requests continuous mode, publishes every range reply (valid or
+// no-return) to RANGE_DATA as a `drivers::range::RangeSample` stamped with
 // its receive time, and logs only link transitions (see
 // `drivers::ptgc12x::LinkEvent`). While nothing is arriving, continuous
 // mode is re-requested every LRF_RETRY_MS: the module powers up idle, so
@@ -1310,7 +1311,8 @@ async fn rangefinder_task(
     mut tx: UartTx<'static, embassy_stm32::mode::Async>,
     mut rx: UartRx<'static, embassy_stm32::mode::Async>,
 ) {
-    use drivers::ptgc12x::{self as lrf, LinkEvent, LinkMonitor, Parser, RangeSample};
+    use drivers::ptgc12x::{self as lrf, LinkEvent, LinkMonitor, Parser};
+    use drivers::range::{RangeSample, RangeSource};
     use embassy_time::{with_timeout, Timer};
 
     let mut parser = Parser::new(false);
@@ -1326,6 +1328,7 @@ async fn rangefinder_task(
 
     let mut last_request: Option<Instant> = None;
     let mut request_now = true;
+    let mut seq: u16 = 0;
 
     defmt::info!("Rangefinder task started (PTGC-12X on UART7, {} baud)", lrf::BAUD);
 
@@ -1353,8 +1356,15 @@ async fn rangefinder_task(
                 bytes_since = bytes_since.saturating_add(n as u32);
                 for &byte in &buf[..n] {
                     let Some(f) = parser.push(byte) else { continue };
-                    if let Some(dm) = f.valid_range_dm() {
-                        RANGE_DATA.signal(RangeSample { range_m: f32::from(dm) * 0.1, t });
+                    if let Some(reading) = lrf::reading(&f) {
+                        RANGE_DATA.signal(RangeSample {
+                            source: RangeSource::Ptgc12x,
+                            reading,
+                            t_rx: t,
+                            age_ms: None, // not reported by the module
+                            seq,
+                        });
+                        seq = seq.wrapping_add(1);
                     }
                     if let Some(ev) = mon.on_frame(t.as_millis(), &f) {
                         match ev {
