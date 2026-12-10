@@ -94,6 +94,7 @@ mod control {
     pub mod pid;
     pub mod position;
 }
+mod accel_mirror;
 mod attitude_mekf;
 mod estimation;
 mod gps_accel;
@@ -349,6 +350,17 @@ static ARMED_FLAG: core::sync::atomic::AtomicBool =
 /// then coasts its predict on zero acceleration with
 /// PosKfParams::coast_sigma_a instead of integrating the bad reading.
 static KF_ACCEL_CLIPPED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// The MEKF heading has been anchored to true north by the magnetometer:
+/// mekf_task -> pos_kf_task. Until then yaw is relative to the boot
+/// heading, and accel_mirror (which needs a known heading) does not run.
+static HEADING_ANCHORED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// accel_mirror has declared a sign-inverted horizontal accelerometer axis:
+/// pos_kf_task -> mekf_task, which then excludes the accelerometer from the
+/// attitude update while armed (body z is sound, so the PosKF keeps it).
+/// Latched until reboot.
+static ACCEL_MIRRORED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 /// Flight samples awaiting a flash write: control loop → persist task.
 ///
@@ -1991,9 +2003,17 @@ async fn mekf_task() {
             }
             let window_invalid = attitude_mekf::accel_window_excluded(clipped, sf_run, armed);
             KF_ACCEL_CLIPPED.store(window_invalid, core::sync::atomic::Ordering::Relaxed);
+            // A mirrored horizontal axis (accel_mirror, declared in
+            // pos_kf_task) excludes the attitude update only, and only
+            // while armed: on the ground there is no drag to mirror and no
+            // thrust-axis aid to replace the update. Measured in sim-eval
+            // (accel_sign_x/y): tilt RMSE 6.1 -> 4.9 / 4.7 deg.
+            let mirror_excluded =
+                armed && ACCEL_MIRRORED.load(core::sync::atomic::Ordering::Relaxed);
+            let update_excluded = window_invalid || mirror_excluded;
             // σ grows with body rate (MekfParams::accel_r_rate_gain).
             let sigma_a = mekf.accel_sigma(gyro_rad);
-            if !window_invalid && mekf.update_accel_sigma(accel_corrected, sigma_a) {
+            if !update_excluded && mekf.update_accel_sigma(accel_corrected, sigma_a) {
                 updates_applied = updates_applied.wrapping_add(1);
             } else {
                 updates_rejected = updates_rejected.wrapping_add(1);
@@ -2006,7 +2026,7 @@ async fn mekf_task() {
             // accel_saturation 6.7 -> 0.9 deg RMS, accel_sign_z 6.7 -> 2.8,
             // airmode 4.8 -> 3.9. Biased by drag in wind.
             if let Some(sigma) = attitude_mekf::thrust_aid_sigma(
-                window_invalid,
+                update_excluded,
                 armed,
                 GPS_ACCEL_FRESH.load(core::sync::atomic::Ordering::Relaxed),
             ) {
@@ -2093,7 +2113,9 @@ async fn mekf_task() {
                 }
             } else {
                 if anchor_pending && mag_anchor_ready(&raw) {
-                    mekf.anchor_heading(ut, DECLINATION_DEG.to_radians());
+                    if mekf.anchor_heading(ut, DECLINATION_DEG.to_radians()) {
+                        HEADING_ANCHORED.store(true, core::sync::atomic::Ordering::Relaxed);
+                    }
                     anchor_pending = false;
                     cal_led_tx.send(CalLed::Saved);
                     defmt::info!(
@@ -2359,6 +2381,11 @@ async fn pos_kf_task() {
     // can repeat a position, and that is still a live fix.
     let mut gps_freshness = control::modes::GpsFreshness::new();
     let mut gps_was_fresh = false;
+    // Sign check on the horizontal accelerometer axes (accel_mirror):
+    // correlates body x/y specific force with GPS velocity. Runs only
+    // armed and with a magnetometer-anchored heading.
+    let mut accel_mirror = accel_mirror::AccelMirrorMonitor::new(accel_mirror::MirrorParams::DEFAULT);
+    let mut last_mirror_fix_at = Instant::now();
 
     let mut ticker = Ticker::every(Duration::from_millis(PERIOD_MS));
     let mut last_report = Instant::now();
@@ -2386,6 +2413,7 @@ async fn pos_kf_task() {
         // ---- Pull latest IMU for predict ----
         if let Some(imu) = IMU_DATA_FOR_KF.try_take() {
             last_imu = Some(imu);
+            accel_mirror.push_accel([imu.accel[0], imu.accel[1]]);
         }
 
         // ---- Predict with world-frame kinematic accel ----
@@ -2537,6 +2565,33 @@ async fn pos_kf_task() {
                 let dt_vel = (now_vel - last_vel_fix_at).as_micros() as f32 * 1e-6;
                 gps_accel.update(vn, ve, dt_vel);
                 last_vel_fix_at = now_vel;
+                // accel_mirror takes the velocity before the deadband.
+                let mirror_live = ARMED_FLAG.load(core::sync::atomic::Ordering::Relaxed)
+                    && HEADING_ANCHORED.load(core::sync::atomic::Ordering::Relaxed);
+                match (mirror_live, last_imu) {
+                    (true, Some(imu)) => {
+                        let [qw, qx, qy, qz] = imu.quaternion;
+                        let yaw = libm::atan2f(2.0 * (qx * qy + qw * qz), qw * qw + qx * qx - qy * qy - qz * qz);
+                        let up = (1.0 - 2.0 * (qx * qx + qy * qy)).clamp(-1.0, 1.0);
+                        let tilt_deg = libm::acosf(up).to_degrees();
+                        let crs = gps.course_deg.to_radians();
+                        let v_ne = [
+                            gps.ground_speed_ms * libm::cosf(crs),
+                            gps.ground_speed_ms * libm::sinf(crs),
+                        ];
+                        let dt_m = (now_vel - last_mirror_fix_at).as_micros() as f32 * 1e-6;
+                        if accel_mirror.on_fix(v_ne, yaw, tilt_deg, dt_m) {
+                            ACCEL_MIRRORED.store(true, core::sync::atomic::Ordering::Relaxed);
+                            let z = accel_mirror.last_statistic().unwrap_or([0.0; 2]);
+                            defmt::warn!(
+                                "accel: horizontal specific force responds to velocity with the wrong sign (z x={=f32} y={=f32}) -- an x or y axis is inverted; accelerometer excluded from attitude (check IMU orientation)",
+                                z[0], z[1],
+                            );
+                        }
+                    }
+                    _ => accel_mirror.hold(),
+                }
+                last_mirror_fix_at = now_vel;
                 gps_vel_fuses_sec = gps_vel_fuses_sec.wrapping_add(1);
                 last_fused_speed = gps.ground_speed_ms;
                 last_fused_course = gps.course_deg;

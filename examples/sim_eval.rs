@@ -192,6 +192,13 @@ fn apply_param(p: &mut EstParams, k: &str, v: &Val) -> bool {
         "est.r_k_gacc" => p.r_k_gacc = x(),
         "est.thrust_aid_sigma" => p.thrust_aid_sigma = x(),
         "est.thrust_aid_always_sigma" => p.thrust_aid_always_sigma = x(),
+        "est.accel_mirror_check" => p.accel_mirror_check = v.boolean(k),
+        "est.mirror_kf_zero_xy" => p.mirror_kf_zero_xy = v.boolean(k),
+        "mirror.hp_tau_s" => p.mirror.hp_tau_s = x(),
+        "mirror.window_tau_s" => p.mirror.window_tau_s = x(),
+        "mirror.warmup_fixes" => p.mirror.warmup_fixes = x() as u32,
+        "mirror.z_trip" => p.mirror.z_trip = x(),
+        "mirror.persist_fixes" => p.mirror.persist_fixes = x() as u32,
         _ => return false,
     }
     true
@@ -319,6 +326,8 @@ fn load_scenario(path: &str, overrides: &BTreeMap<String, Val>) -> Scenario {
                 sc.track_vel_ne = [x[0], x[1]];
             }
             "track_start_s" => sc.track_start_s = v.num(k),
+            "start_yaw_deg" => sc.start_yaw_deg = v.num(k),
+            "control_on_truth" => sc.control_on_truth = v.boolean(k),
             // The controller is part of the exam, not a tunable here.
             "ctrl.rate_kp" => s.tun.rate.kp = v.num(k),
             "ctrl.rate_ki" => s.tun.rate.ki = v.num(k),
@@ -415,6 +424,10 @@ fn run_scenario(s: &Scenario, detail: bool) -> Score {
                 r.accel_updates_applied + r.accel_updates_rejected,
                 100.0 * r.rail_steps as f64 / r.steps.max(1) as f64,
                 r.bias_err_dps,
+            );
+            eprintln!(
+                "{:<22} seed {seed}: accel_mirror evaluated={} z_min={:.2} z_max={:.2} fault_t={:?}",
+                s.name, r.mirror_evaluated, r.mirror_stat_min, r.mirror_stat_max, r.mirror_fault_t,
             );
             if s.sc.range.enabled() {
                 let hagl_rms = (r.hagl_sq / r.hagl_samples.max(1) as f64).sqrt();
@@ -656,18 +669,19 @@ fn main() -> ExitCode {
     let s = load_scenario(&cfg, &overrides);
     if trace {
         // CSV of the first seed to stderr, every 10th outer tick (10 Hz).
-        eprintln!("t,tilt_err,roll,pitch,roll_est,pitch_est,n,e,n_est,e_est,vn,ve,vn_est,ve_est,gacc_n,gacc_e,acc_n,acc_e,alt_err,upd");
+        eprintln!("t,tilt_err,roll,pitch,roll_est,pitch_est,n,e,n_est,e_est,vn,ve,vn_est,ve_est,gacc_n,gacc_e,acc_n,acc_e,alt_err,upd,sf_x,sf_y,mirror_zx,mirror_zy");
         let mut k = 0u32;
         est_eval::run_traced(&s.sc, &s.params, &s.tun, s.seeds[0], &mut |r| {
             k += 1;
             if k % 10 == 1 {
                 eprintln!(
-                    "{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{}",
+                    "{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{:.3},{:.3},{:.2},{:.2}",
                     r.t, r.tilt_err_deg, r.roll_true, r.pitch_true, r.roll_est, r.pitch_est,
                     r.pos_true[0], r.pos_true[1], r.pos_est[0], r.pos_est[1],
                     r.vel_true[0], r.vel_true[1], r.vel_est[0], r.vel_est[1],
                     r.gps_accel[0], r.gps_accel[1], r.accel_true[0], r.accel_true[1],
-                    r.alt_err, r.accel_update_applied as u8
+                    r.alt_err, r.accel_update_applied as u8,
+                    r.body_sf_xy[0], r.body_sf_xy[1], r.mirror_z[0], r.mirror_z[1]
                 );
             }
         });

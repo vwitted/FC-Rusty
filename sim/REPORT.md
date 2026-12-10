@@ -43,14 +43,14 @@ rule"). Every candidate is logged in sim/ITERATIONS.md.
 
 ## Results
 
-Exam (seeds 1–4), baseline → final. Against the baseline, 28 metrics improve and two regress, both
-from iteration 23: `accel_sign_x` and `accel_sign_y` tilt RMSE.
+Exam (seeds 1–4), baseline → final. Iteration 23 had left `accel_sign_x` and `accel_sign_y` tilt RMSE
+worse than the baseline (6.10, 6.12); iteration 25 brings both below it.
 
 | Scenario | tilt RMSE (deg) | alt RMSE (m) | max overshoot | diverged (of 4) | pass |
 |---|---|---|---|---|---|
 | accel_saturation | 15.61 → 0.86 | 4.32 → 0.32 | 0.000 → 0.000 | 2 → 0 | no → yes |
-| accel_sign_x | 5.59 → 6.10 | 0.20 → 0.20 | 0.000 → 0.000 | 0 → 0 | no → no |
-| accel_sign_y | 5.81 → 6.12 | 0.21 → 0.20 | 0.000 → 0.000 | 0 → 0 | no → no |
+| accel_sign_x | 5.59 → 4.87 | 0.20 → 0.20 | 0.000 → 0.000 | 0 → 0 | no → no |
+| accel_sign_y | 5.81 → 4.67 | 0.21 → 0.20 | 0.000 → 0.000 | 0 → 0 | no → no |
 | accel_sign_z | — → 2.78 | — → 0.22 | — → 0.000 | 4 → 0 | no → no |
 | airmode_transitions | 4.77 → 1.63 | 0.21 → 0.19 | 0.091 → 0.072 | 0 → 0 | no → yes |
 | altitude_steps | 6.16 → 0.74 | 0.58 → 0.21 | 0.306 → 0.142 | 0 → 0 | no → yes |
@@ -67,8 +67,8 @@ Held-out seeds 5–12, baseline-equivalent parameters → final:
 | Scenario | tilt RMSE (deg) | alt RMSE (m) | diverged (of 8) | pass |
 |---|---|---|---|---|
 | accel_saturation | 20.39 → 0.92 | 4.18 → 0.34 | 7 → 0 | no → yes |
-| accel_sign_x | 5.69 → 6.20 | 0.18 → 0.19 | 3 → 0 | no → no |
-| accel_sign_y | 5.44 → 6.31 | 0.18 → 0.19 | 1 → 0 | no → no |
+| accel_sign_x | 5.69 → 4.66 | 0.18 → 0.19 | 3 → 0 | no → no |
+| accel_sign_y | 5.44 → 4.91 | 0.18 → 0.19 | 1 → 0 | no → no |
 | accel_sign_z | — → 2.86 | — → 0.22 | 8 → 0 | no → no |
 | airmode_transitions | 4.35 → 1.56 | 0.20 → 0.20 | 0 → 0 | no → yes |
 | altitude_steps | 6.54 → 0.90 | 0.51 → 0.20 | 0 → 0 | no → yes |
@@ -181,8 +181,15 @@ Against iteration 21's estimator:
      control-side task.
 2. **Accelerometer x/y sign inversion.** A static inversion is unobservable. A multirotor's horizontal
    body specific force is drag only, so a mirrored axis is self-consistent with a mirrored tilt. The MEKF
-   settles about 2× the wind-holding tilt away, and no innovation gate fires (iteration 2). Detecting it
-   needs a dynamic GPS/IMU correlation monitor, which was not built.
+   settles about 2× the wind-holding tilt away, and no innovation gate fires (iteration 2).
+   - Iteration 25 adds a dynamic check (`src/accel_mirror.rs`): drag opposes velocity, so the sign of the
+     body specific force's response to GPS velocity changes identifies an inverted axis. On detection the
+     accelerometer leaves the attitude update. Tilt RMSE 6.1 → 4.9 / 4.7°, pooled over the whole run,
+     including the 7–16 s before detection.
+   - Limits: it needs wind or motion (the drag response must exceed the noise), a magnetometer-anchored
+     heading (a heading error beyond ~45° reads as an inversion, so it does not run without one), and tilt
+     under 20°. Both axes inverted is indistinguishable from a 180° heading error. Gusts and GPS latency
+     are not modelled.
 3. **GPS dropout in wind.** After iteration 23 the 10 s dropout no longer diverges (0/4 exam, 0/8
    held out). The underlying limit stands for longer outages:
    - Once the GPS compensation decays, the accel update pulls the estimate toward the thrust axis. A

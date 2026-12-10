@@ -44,6 +44,7 @@ use crate::attitude_mekf::{
     AccelDecimator, AttitudeMekf, MekfParams,
     ACCEL_DECIMATION, G_MPS2,
 };
+use crate::accel_mirror::{AccelMirrorMonitor, MirrorParams};
 use crate::control::altitude::AltitudeController;
 use crate::control::mixer::{ControlDemand, Mixer, QUAD_X};
 use crate::control::mpc::{AttitudeMpc, MpcModel};
@@ -127,6 +128,14 @@ pub struct EstParams {
     /// Fuse rangefinder samples into the PosKF, as pos_kf_task does.
     pub range_fusion: bool,
     pub range: RangeFusionParams,
+    /// Act on accel_mirror::AccelMirrorMonitor: once it declares a mirrored
+    /// horizontal axis, exclude the accelerometer as for the specific-force
+    /// invariant. The monitor always runs and is reported either way.
+    pub accel_mirror_check: bool,
+    pub mirror: MirrorParams,
+    /// Once mirrored, predict the PosKF with body x/y specific force zeroed
+    /// (thrust only) instead of the mirrored reading.
+    pub mirror_kf_zero_xy: bool,
 }
 
 impl EstParams {
@@ -153,6 +162,9 @@ impl EstParams {
             thrust_aid_always_sigma: crate::attitude_mekf::THRUST_AID_SIGMA_VALID,
             range_fusion: true,
             range: RangeFusionParams::FIRMWARE,
+            accel_mirror_check: true,
+            mirror: MirrorParams::DEFAULT,
+            mirror_kf_zero_xy: false,
         }
     }
 }
@@ -218,6 +230,10 @@ pub struct EstScenario {
     /// origin.
     pub track_vel_ne: [f32; 2],
     pub track_start_s: f32,
+    /// True heading at the start, deg. The MEKF starts at 0, so a nonzero
+    /// value is an unanchored-heading error (relative boot heading). The
+    /// yaw reference starts here too, so the aircraft does not turn.
+    pub start_yaw_deg: f32,
 }
 
 impl EstScenario {
@@ -253,6 +269,7 @@ impl EstScenario {
             range: RangeSimParams::OFF,
             track_vel_ne: [0.0; 2],
             track_start_s: 0.0,
+            start_yaw_deg: 0.0,
         }
     }
 }
@@ -327,6 +344,13 @@ pub struct EstRun {
     /// samples, so a failed seed is scored rather than dropped.
     pub tilt_sq_penalised: f64,
     pub samples_scheduled: u64,
+    /// accel_mirror: fixes on which the statistic was evaluated, the
+    /// extremes of the larger per-axis z (positive = reads inverted), and
+    /// the time the fault was declared (None: never).
+    pub mirror_evaluated: u64,
+    pub mirror_stat_min: f32,
+    pub mirror_stat_max: f32,
+    pub mirror_fault_t: Option<f32>,
 }
 
 /// Chi-square 95 % quantiles for 1, 2, 3 and 6 degrees of freedom.
@@ -420,6 +444,10 @@ pub struct TraceRow {
     pub accel_update_applied: bool,
     /// Estimated minus true yaw, wrapped, deg.
     pub yaw_err_deg: f32,
+    /// Body x/y specific force as the estimator sees it (window mean), m/s².
+    pub body_sf_xy: [f32; 2],
+    /// accel_mirror per-axis z at the last fix; NaN when not evaluated.
+    pub mirror_z: [f32; 2],
 }
 
 /// Fly one seed of one scenario with the given estimator parameters.
@@ -442,6 +470,10 @@ pub fn run_traced(
     let mixer: Mixer<4> = Mixer { mix: QUAD_X.mix };
 
     let mut sim = QuadSim::new_hovering(sc.plant, sc.start_alt);
+    if sc.start_yaw_deg != 0.0 {
+        sim.set_attitude_deg(0.0, 0.0, sc.start_yaw_deg);
+    }
+    let mut mirror = AccelMirrorMonitor::new(p.mirror);
     let mut deg = Degrader::new(sc.deg, seed);
     let mut gps = GpsSim::with_velocity_noise(
         10.0,
@@ -501,7 +533,7 @@ pub fn run_traced(
         anchor_pending = true;
     }
     let mut motor_mean = hover;
-    let mut yaw_ref = 0.0f32;
+    let mut yaw_ref = sc.start_yaw_deg * DEG2RAD;
     let mut yaw_i = 0usize;
 
     let mut alt_ctrl = AltitudeController::new(tun.alt, hover);
@@ -523,7 +555,7 @@ pub fn run_traced(
     let mut alt_edge: Option<Edge> = None;
     let mut att_edge: Option<Edge> = None;
 
-    let mut out = EstRun::default();
+    let mut out = EstRun { mirror_stat_min: f32::INFINITY, mirror_stat_max: f32::NEG_INFINITY, ..EstRun::default() };
     let steps = (sc.total_s / dt) as usize;
     out.steps = steps as u64;
     out.samples_scheduled = steps.div_ceil(ACCEL_DECIMATION as usize) as u64;
@@ -623,11 +655,20 @@ pub fn run_traced(
             // ARMED_FLAG would be. The invariant and the thrust aid are
             // gated on it through the same helpers main.rs calls.
             let armed = true;
+            mirror.push_accel([m[0], m[1]]);
+            let mirrored = p.accel_mirror_check && mirror.fault();
             let window_clipped = clipped_in_window
                 || (implausible && accel_window_excluded(false, sf_run, armed));
             clipped_in_window = false;
-            let skip = p.clip_skip_update && window_clipped;
+            // A mirrored horizontal axis excludes the window from the
+            // attitude update only: body z is sound, so the PosKF keeps
+            // predicting on it.
+            let skip = p.clip_skip_update && (window_clipped || mirrored);
             kf_coast = p.clip_kf_coast && window_clipped;
+            if mirrored && p.mirror_kf_zero_xy {
+                a_kf[0] = 0.0;
+                a_kf[1] = 0.0;
+            }
             gps_was_fresh |= gps_accel.is_fresh();
             let gps_lost = gps_was_fresh && !gps_accel.is_fresh();
             let sig0 = if p.sigma_a_uncompensated > 0.0 && gps_lost {
@@ -709,6 +750,27 @@ pub fn run_traced(
                     libm::atan2f(fve, fvn) * RAD2DEG,
                 );
                 kf.update_gps_velocity_scaled(vn, ve, p.gps_vel_sigma);
+                // accel_mirror takes the velocity before the deadband and
+                // needs a known heading. The firmware gates it on a
+                // magnetometer-anchored heading; here the heading is known
+                // when the run starts at the estimator's yaw (0) or the
+                // heading has been anchored.
+                let heading_known = sc.start_yaw_deg == 0.0 || (sc.mag.enabled() && !anchor_pending && sc.mag_calibrated);
+                if heading_known {
+                    let zb = quat_rotate(mekf.quaternion(), [0.0, 0.0, 1.0]);
+                    let tilt_est = libm::acosf(zb[2].clamp(-1.0, 1.0)) * RAD2DEG;
+                    if mirror.on_fix([fvn, fve], quat_yaw(mekf.quaternion()), tilt_est, t - last_fix_t) {
+                        out.mirror_fault_t = Some(t);
+                    }
+                    if let Some(z) = mirror.last_statistic() {
+                        let zmax = z[0].max(z[1]);
+                        out.mirror_evaluated += 1;
+                        out.mirror_stat_min = out.mirror_stat_min.min(zmax);
+                        out.mirror_stat_max = out.mirror_stat_max.max(zmax);
+                    }
+                } else {
+                    mirror.hold();
+                }
                 gps_accel.update(vn, ve, t - last_fix_t);
                 last_fix_t = t;
             }
@@ -878,6 +940,8 @@ pub fn run_traced(
                 alt_err: ae,
                 accel_update_applied: last_applied,
                 yaw_err_deg: ye,
+                body_sf_xy: [a_kf[0], a_kf[1]],
+                mirror_z: mirror.last_statistic().unwrap_or([f32::NAN; 2]),
             });
             out.tilt_sq += (tilt * tilt) as f64;
             out.alt_sq += (ae * ae) as f64;

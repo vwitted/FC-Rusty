@@ -180,6 +180,14 @@ d`).
    RC-loss ladder takes FailsafeLand instead of GpsRescue; restored after
    3 s of continuous fixes. Host-tested only. Open: gyro-sign faults are unrecoverable because the rate loop shares the
    signal. Full record: sim/REPORT.md, sim/ITERATIONS.md.
+   Mirrored x/y accel axis (2026-12-10, iteration 25): `accel_mirror` in
+   pos_kf_task fits body x/y specific force against GPS velocity; drag
+   gives the response a fixed sign, so a wrong sign held for 2 s declares
+   the fault (defmt warning, latched until reboot) and mekf_task drops the
+   accel from the attitude update while armed. Runs only armed, with a
+   magnetometer-anchored heading, under 20 deg tilt. Sim: detected on
+   24/24 seeds, no healthy trips; tilt RMS 6.1 -> 4.8 deg. Not run on
+   hardware or in Renode.
 
 5. **Interrupt-executor split (2026-11-18). Compiled; not bench-tested.**
    The IMU read, `mekf_task` and `control_loop` run on an
