@@ -21,8 +21,10 @@
 //     mounting orientation and vehicle attitude.
 //   - Resolution is 0.1 m. Specified accuracy is +/-0.7 m up to 100 m,
 //     +/-(0.7 + 0.004 d) m beyond.
-//   - Specified minimum range is 5 m (90 % reflectivity white plate).
-//     The driver does not filter short readings; the consumer decides.
+//   - Specified range is 5-1200 m (90 % reflectivity white plate).
+//     `reading` reports readings outside it as no return: the sensor's
+//     limits are applied here, where the sensor is known, so consumers
+//     can gate on sigma alone.
 //   - Continuous mode runs at about 3 Hz on a steady target and 2 Hz
 //     when the target changes.
 //   - Timestamps are taken when the frame is received. The module's
@@ -50,6 +52,14 @@ pub mod cmd {
 
 /// STA value that marks a successful measurement.
 pub const STA_OK: u8 = 1;
+
+/// Specified measuring range, decimetres. Readings outside it are
+/// reported as no return.
+pub const MIN_RANGE_DM: u16 = 50;
+pub const MAX_RANGE_DM: u16 = 12_000;
+
+/// Range resolution, metres (one decimetre count).
+pub const RESOLUTION_M: f32 = 0.1;
 
 /// No frame of any kind for this long counts as a silent link.
 pub const SILENCE_MS: u64 = 2_000;
@@ -272,9 +282,15 @@ impl LinkMonitor {
 /// +/-(0.7 + 0.004 d) m beyond (building target; the step at 100 m is in
 /// the datasheet). It does not state the confidence level; the bound is
 /// taken as 2 sigma until flight logs give a measured figure.
+///
+/// The 0.1 m quantisation (uniform, sigma = res / sqrt(12) = 0.029 m) is
+/// added in quadrature; it is negligible against the bound but part of
+/// the contract that sigma covers every known error source.
 pub fn sigma_m(range_m: f32) -> f32 {
     let bound = if range_m <= 100.0 { 0.7 } else { 0.7 + 0.004 * range_m };
-    bound / 2.0
+    let acc = bound / 2.0;
+    let quant_var = RESOLUTION_M * RESOLUTION_M / 12.0;
+    libm::sqrtf(acc * acc + quant_var)
 }
 
 /// The published reading for a range reply, or `None` for any other frame.
@@ -284,11 +300,11 @@ pub fn reading(f: &Frame) -> Option<crate::RangeReading> {
         return None;
     }
     Some(match f.valid_range_dm() {
-        Some(dm) => {
+        Some(dm) if (MIN_RANGE_DM..=MAX_RANGE_DM).contains(&dm) => {
             let range_m = f32::from(dm) * 0.1;
             RangeReading::Valid { range_m, sigma_m: sigma_m(range_m) }
         }
-        None => RangeReading::NoReturn,
+        _ => RangeReading::NoReturn,
     })
 }
 
@@ -361,10 +377,24 @@ mod tests {
 
     #[test]
     fn sigma_follows_datasheet_bound_as_two_sigma() {
-        assert_eq!(sigma_m(5.0), 0.35);
-        assert_eq!(sigma_m(100.0), 0.35);
-        assert!((sigma_m(500.0) - 1.35).abs() < 1e-6); // (0.7 + 2.0) / 2
-        assert!((sigma_m(1200.0) - 2.75).abs() < 1e-6); // (0.7 + 4.8) / 2
+        // Bound / 2, with 0.1 m quantisation (variance 0.01 / 12) added.
+        let q = 0.01_f32 / 12.0;
+        let expect = |half: f32| libm::sqrtf(half * half + q);
+        assert!((sigma_m(5.0) - expect(0.35)).abs() < 1e-6);
+        assert!((sigma_m(100.0) - expect(0.35)).abs() < 1e-6);
+        assert!((sigma_m(500.0) - expect(1.35)).abs() < 1e-6); // (0.7 + 2.0) / 2
+        assert!((sigma_m(1200.0) - expect(2.75)).abs() < 1e-6); // (0.7 + 4.8) / 2
+        assert!(sigma_m(5.0) > 0.35 && sigma_m(5.0) < 0.352);
+    }
+
+    #[test]
+    fn readings_outside_the_specified_range_are_no_return() {
+        use crate::RangeReading;
+        let at = |dm: u16| reading(&frame(cmd::CONTINUOUS, [1, 0xFF, (dm >> 8) as u8, dm as u8]));
+        assert_eq!(at(49), Some(RangeReading::NoReturn));
+        assert!(matches!(at(50), Some(RangeReading::Valid { .. })));
+        assert!(matches!(at(12_000), Some(RangeReading::Valid { .. })));
+        assert_eq!(at(12_001), Some(RangeReading::NoReturn));
     }
 
     #[test]
@@ -373,7 +403,8 @@ mod tests {
         match reading(&frame(cmd::CONTINUOUS, [1, 0xFF, 0x04, 0xD2])) {
             Some(RangeReading::Valid { range_m, sigma_m }) => {
                 assert!((range_m - 123.4).abs() < 1e-4);
-                assert!((sigma_m - (0.7 + 0.004 * 123.4) / 2.0).abs() < 1e-5);
+                assert!((sigma_m - super::sigma_m(123.4)).abs() < 1e-6);
+                assert!(sigma_m > (0.7 + 0.004 * 123.4) / 2.0);
             }
             other => panic!("expected Valid, got {:?}", other),
         }

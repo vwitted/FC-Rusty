@@ -1,10 +1,18 @@
 //! Range module firmware.
 //!
 //! Board: WeAct Studio STM32H743VIT6 core board. Reads a Benewake TFmini
-//! Plus (0.1-12 m) and a PTGC-12X (5-1200 m), timestamps every reading, and
-//! forwards each one to the flight controller as a `range_proto::link`
-//! frame. The FC applies attitude and mounting; this firmware sends raw
-//! slant range plus a per-reading 1-sigma.
+//! Plus (0.1-12 m) and a PTGC-12X (5-1200 m) and sends the flight
+//! controller `range_proto::link` frames:
+//!   - one range frame per VALID reading, each reading sent once and never
+//!     combined with another, with raw slant range, a 1-sigma covering every
+//!     known error source, and its age;
+//!   - a status frame every `link::STATUS_PERIOD_MS` with each sensor's
+//!     health, so the FC can tell "nothing in range" from "link dead".
+//!
+//! This firmware holds the sensor knowledge (validity rules, range
+//! windows, uncertainty models, all in range-proto). The FC is
+//! sensor-agnostic: it fuses by sigma and age, applies attitude and
+//! mounting, and gates each decision on the uncertainty it needs.
 //!
 //! Pin map (115200 8N1 on every UART; signal levels 3.3 V):
 //!
@@ -33,7 +41,7 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use defmt::{info, warn};
 use defmt_rtt as _;
@@ -43,10 +51,11 @@ use embassy_stm32::usart::{self, BufferedUart};
 use embassy_stm32::{bind_interrupts, peripherals};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
-use embassy_time::{Duration, Instant, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
 use embedded_io_async::{Read, Write};
 use panic_probe as _;
-use range_proto::{RangeReading, RangeSource, link, ptgc12x, tfmini};
+use range_proto::link::{self, SensorHealth};
+use range_proto::{RangeReading, RangeSource, ptgc12x, tfmini};
 use static_cell::StaticCell;
 
 bind_interrupts!(struct Irqs {
@@ -74,7 +83,7 @@ const TFMINI_DEBOUNCE_FRAMES: u16 = 10;
 /// PTGC continuous mode is re-requested this often while it is silent.
 const PTGC_RETRY: Duration = Duration::from_millis(2_000);
 
-/// One reading on its way to the FC link.
+/// One valid reading on its way to the FC link.
 ///
 /// The measurement time is kept as receive time plus latency rather than
 /// as `t_rx - latency`: embassy-time's `Instant - Duration` panics on
@@ -82,13 +91,64 @@ const PTGC_RETRY: Duration = Duration::from_millis(2_000);
 /// Renode).
 struct Sample {
     source: RangeSource,
-    reading: RangeReading,
+    range_m: f32,
+    sigma_m: f32,
     t_rx: Instant,
     meas_to_rx: Duration,
 }
 
 /// Sensor tasks -> link task. 32 deep: ~300 ms of TFmini output.
 static SAMPLES: Channel<CriticalSectionRawMutex, Sample, 32> = Channel::new();
+
+/// Per-sensor state for status frames, written by the sensor tasks and read
+/// by the link task.
+struct Track {
+    /// Milliseconds since boot of the latest frame of any kind, plus one;
+    /// 0 means no frame yet. u32 ms wraps after 49 days.
+    last_frame_ms_p1: AtomicU32,
+    /// Whether the latest reading was valid.
+    last_valid: AtomicBool,
+}
+
+impl Track {
+    const fn new() -> Self {
+        Self { last_frame_ms_p1: AtomicU32::new(0), last_valid: AtomicBool::new(false) }
+    }
+
+    /// Record a frame at `t`; `valid` is None for frames that carry no
+    /// reading (PTGC self-test, stop acknowledgement).
+    fn note(&self, t: Instant, valid: Option<bool>) {
+        self.last_frame_ms_p1.store((t.as_millis() as u32).wrapping_add(1), Relaxed);
+        if let Some(v) = valid {
+            self.last_valid.store(v, Relaxed);
+        }
+    }
+
+    fn health(&self, now: Instant) -> SensorHealth {
+        let p1 = self.last_frame_ms_p1.load(Relaxed);
+        if p1 == 0 {
+            return SensorHealth::Absent;
+        }
+        let since = (now.as_millis() as u32).wrapping_sub(p1.wrapping_sub(1));
+        if u64::from(since) >= SILENCE.as_millis() {
+            SensorHealth::Silent
+        } else if self.last_valid.load(Relaxed) {
+            SensorHealth::InRange
+        } else {
+            SensorHealth::NoTarget
+        }
+    }
+}
+
+static TRACK_PTGC: Track = Track::new();
+static TRACK_TFMINI: Track = Track::new();
+
+fn track(source: RangeSource) -> &'static Track {
+    match source {
+        RangeSource::Ptgc12x => &TRACK_PTGC,
+        RangeSource::TfminiPlus => &TRACK_TFMINI,
+    }
+}
 
 // Counters for the periodic status line.
 static TFMINI_FRAMES: AtomicU32 = AtomicU32::new(0);
@@ -97,9 +157,15 @@ static LINK_FRAMES: AtomicU32 = AtomicU32::new(0);
 static QUEUE_DROPS: AtomicU32 = AtomicU32::new(0);
 static LINK_TX_ERRORS: AtomicU32 = AtomicU32::new(0);
 
+/// Record a reading in the sensor's health and queue it for the link if
+/// valid. Invalid readings are not sent: the status frame reports them.
 fn publish(source: RangeSource, reading: RangeReading, t_rx: Instant, meas_to_rx: Duration) {
-    if SAMPLES.try_send(Sample { source, reading, t_rx, meas_to_rx }).is_err() {
-        QUEUE_DROPS.fetch_add(1, Relaxed);
+    let valid = matches!(reading, RangeReading::Valid { .. });
+    track(source).note(t_rx, Some(valid));
+    if let RangeReading::Valid { range_m, sigma_m } = reading {
+        if SAMPLES.try_send(Sample { source, range_m, sigma_m, t_rx, meas_to_rx }).is_err() {
+            QUEUE_DROPS.fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -171,19 +237,37 @@ async fn main(spawner: Spawner) {
 
 #[embassy_executor::task]
 async fn link_task(mut uart: BufferedUart<'static>) {
-    // Per-source sequence counters, indexed by source id.
-    let mut seq = [0u16; 4];
+    let status_period = Duration::from_millis(u64::from(link::STATUS_PERIOD_MS));
+    // Per-source counters of range frames, indexed by source id.
+    let mut seq = [0u16; link::MAX_SOURCES + 1];
+    let mut status = link::Status::default();
+    let mut next_status = Instant::now() + status_period;
     loop {
-        let s = SAMPLES.receive().await;
-        let age = (Instant::now().saturating_duration_since(s.t_rx) + s.meas_to_rx).as_millis();
-        let i = usize::from(s.source.id()) % seq.len();
-        let frame = link::encode(&link::Measurement {
-            source: s.source,
-            reading: s.reading,
-            seq: seq[i],
-            age_ms: age.min(u64::from(u16::MAX)) as u16,
-        });
-        seq[i] = seq[i].wrapping_add(1);
+        let frame = match with_deadline(next_status, SAMPLES.receive()).await {
+            Ok(s) => {
+                let age = (Instant::now().saturating_duration_since(s.t_rx) + s.meas_to_rx).as_millis();
+                let i = usize::from(s.source.id());
+                let f = link::encode_range(&link::RangeMeasurement {
+                    source: s.source,
+                    range_m: s.range_m,
+                    sigma_m: s.sigma_m,
+                    seq: seq[i],
+                    age_ms: age.min(u64::from(u16::MAX)) as u16,
+                });
+                seq[i] = seq[i].wrapping_add(1);
+                f
+            }
+            Err(_) => {
+                let now = Instant::now();
+                for src in [RangeSource::Ptgc12x, RangeSource::TfminiPlus] {
+                    status.set(src, track(src).health(now));
+                }
+                let f = link::encode_status(&status);
+                status.seq = status.seq.wrapping_add(1);
+                next_status += status_period;
+                f
+            }
+        };
         match uart.write_all(&frame).await {
             Ok(()) => LINK_FRAMES.fetch_add(1, Relaxed),
             Err(_) => LINK_TX_ERRORS.fetch_add(1, Relaxed),
@@ -315,8 +399,10 @@ async fn ptgc_task(mut uart: BufferedUart<'static>) {
                 for &b in &buf[..n] {
                     let Some(f) = parser.push(b) else { continue };
                     PTGC_FRAMES.fetch_add(1, Relaxed);
-                    if let Some(reading) = ptgc12x::reading(&f) {
-                        publish(RangeSource::Ptgc12x, reading, t, PTGC_MEAS_TO_RX);
+                    match ptgc12x::reading(&f) {
+                        Some(reading) => publish(RangeSource::Ptgc12x, reading, t, PTGC_MEAS_TO_RX),
+                        // Self-test or acknowledgement: alive, no reading.
+                        None => TRACK_PTGC.note(t, None),
                     }
                     match mon.on_frame(t.as_millis(), &f) {
                         Some(LinkEvent::FirstContact { valid }) => {

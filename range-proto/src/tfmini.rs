@@ -48,6 +48,8 @@ pub const STRENGTH_SATURATED: u16 = 0xFFFF;
 pub const MIN_RANGE_CM: u16 = 10;
 /// Specified maximum range; the output field never exceeds it.
 pub const MAX_RANGE_CM: u16 = 1200;
+/// Range resolution, metres (one centimetre count).
+pub const RESOLUTION_M: f32 = 0.01;
 
 pub mod cmd {
     /// Command header.
@@ -181,11 +183,13 @@ pub fn accuracy_bound_m(range_m: f32) -> f32 {
 /// taken as 2 sigma (the manual does not state its confidence level; the
 /// PTGC-12X bound is treated the same way). Added in quadrature: the
 /// accuracy term is a slowly varying bias, the repeatability term is
-/// per-frame noise, and the consumer sees their sum.
+/// per-frame noise, and the consumer sees their sum. The 1 cm
+/// quantisation (sigma = res / sqrt(12)) is added the same way.
 pub fn sigma_m(range_m: f32, strength: u16, rate_hz: f32) -> f32 {
     let rep = repeat_sigma_m(strength, rate_hz);
     let acc = accuracy_bound_m(range_m) / 2.0;
-    libm::sqrtf(rep * rep + acc * acc)
+    let quant_var = RESOLUTION_M * RESOLUTION_M / 12.0;
+    libm::sqrtf(rep * rep + acc * acc + quant_var)
 }
 
 /// The published reading for one frame, at output rate `rate_hz`.
@@ -281,9 +285,11 @@ mod tests {
 
     #[test]
     fn sigma_includes_accuracy_floor() {
-        // Strong return at 2 m: repeatability ~0, floor = 5 cm / 2.
+        // Strong return at 2 m: repeatability ~0, floor = 5 cm / 2 plus
+        // 1 cm quantisation.
         let s = sigma_m(2.0, 65000, 100.0);
-        assert!((s - 0.025).abs() < 1e-6, "{s}");
+        let expect = libm::sqrtf(0.025 * 0.025 + 0.0001 / 12.0);
+        assert!((s - expect).abs() < 1e-6, "{s}");
         // At 10 m the bound is 1 % = 10 cm, sigma >= 5 cm.
         assert!(sigma_m(10.0, 65000, 100.0) >= 0.05 - 1e-6);
         match reading(&Frame { dist_cm: 200, strength: 1000, temp_raw: 0 }, 100.0) {

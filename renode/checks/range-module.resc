@@ -6,13 +6,16 @@
 #
 #   $lrf   USART3 TX: the PTGC-12X continuous-mode request.
 #   $tfm   USART2 TX: the TFmini Plus output-enable command.
-#   $link  USART1 TX: one link frame per injected reading, CRC-valid, with
-#          the expected source, seq, status, range, sigma and age.
+#   $link  USART1 TX: one range frame per VALID injected reading (the
+#          no-return reading produces none), CRC-valid, with the expected
+#          source, seq, range, sigma and age; and status frames every
+#          200 ms, the last one reporting both sensors in range.
 #
 # Injected (each byte list is one frame):
 #   t=0.10 s  TFmini 250 cm / strength 1000 (x3); PTGC STA=1, 100 dm
 #   t=0.15 s  TFmini dist 0 / strength 50 (no return)
 #   t=0.20 s  TFmini 250 cm / strength 1000 (x2)
+# then runs to t=0.45 s so a status frame follows every injection.
 #
 # The PTGC reply arrives ~0.1 s after boot, before its assumed 250 ms
 # latency has elapsed: that is the case that once panicked on Instant
@@ -93,7 +96,7 @@ sysbus.usart2 WriteChar 0x03
 sysbus.usart2 WriteChar 0xC8
 sysbus.usart2 WriteChar 0x08
 sysbus.usart2 WriteChar 0x67
-emulation RunFor "0.1"
+emulation RunFor "0.25"
 
 echo "RESULT-BEGIN"
 sysbus.cpu PC
