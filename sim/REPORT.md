@@ -50,7 +50,8 @@ equals these final values.
 
 The table predates iteration 27 (2026-12-10, delay-matched GPS compensation with an in-flight
 latency estimate), which was adopted against the acceptance rule on the user's decision. Since then
-`sim/latest.json` differs from these values and from `sim/baseline.json`: tilt RMSE airmode 1.63 →
+`sim/latest.json` differs from these values; `sim/baseline.json` was re-blessed from it on the
+user's instruction. Tilt RMSE airmode 1.63 →
 0.91, gps_dropout_10s 2.46 → 1.32, nominal_hover 0.58 → 0.52; regressed accel_sign_x 6.10 → 6.24,
 accel_sign_y 6.12 → 6.29, gyro_sign_z 16.8 → 20.8. See `sim/ITERATIONS.md`, rows 26–27.
 
