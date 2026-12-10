@@ -361,12 +361,11 @@ static HEADING_ANCHORED: core::sync::atomic::AtomicBool =
 /// ms: pos_kf_task (gps_latency::LatencyTracker) -> mekf_task.
 static GPS_COMP_LATENCY_MS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
-/// Latency stored in flash at boot, ms; u32::MAX = none: main -> pos_kf_task.
-static STORED_GPS_LATENCY_MS: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(u32::MAX);
-/// A newly learned latency to persist (disarmed), ms: pos_kf_task ->
-/// persist task.
-static LATENCY_SAVE: Signal<CriticalSectionRawMutex, u16> = Signal::new();
+/// A newly learned latency to persist (disarmed), ms, with the receiver
+/// it was learned with: pos_kf_task -> persist task.
+static LATENCY_SAVE: Signal<CriticalSectionRawMutex, (u16, persist::record::GpsSignature)> = Signal::new();
+/// The GPS receiver's signature, once identified: gps_task -> pos_kf_task.
+static GPS_SIGNATURE: Signal<CriticalSectionRawMutex, persist::record::GpsSignature> = Signal::new();
 /// Flight samples awaiting a flash write: control loop → persist task.
 ///
 /// A bounded channel, and the control loop uses `try_send` so a slow or
@@ -555,14 +554,17 @@ async fn main(spawner: Spawner) {
         config.mag_hard_iron_ut[1],
         config.mag_hard_iron_ut[2],
     );
-    match config.gps_latency_ms {
-        Some(ms) => defmt::info!("persist: stored GPS latency {=u16} ms", ms),
+    match config.gps_latency {
+        Some((ms, sig)) => defmt::info!(
+            "persist: stored GPS latency {=u16} ms (protocol {=u8}, {=u32} baud, {=u16} ms interval, chip ID {=[u8]:02x})",
+            ms,
+            sig.protocol,
+            sig.baud,
+            sig.interval_ms,
+            &sig.id[..sig.id_len as usize],
+        ),
         None => defmt::info!("persist: no stored GPS latency"),
     }
-    STORED_GPS_LATENCY_MS.store(
-        config.gps_latency_ms.map_or(u32::MAX, u32::from),
-        core::sync::atomic::Ordering::Relaxed,
-    );
     // ---- Blackbox dump ----
     // Before anything else is spawned. The dump writes tens of thousands
     // of lines, far faster than 115200 baud drains them, so the logger's
@@ -622,7 +624,7 @@ async fn main(spawner: Spawner) {
                 mag_hard_iron_ut: [1.0, 2.0, 3.0],
                 declination_rad: 0.1234,
                 mag_calibrated: true,
-                gps_latency_ms: config.gps_latency_ms,
+                gps_latency: config.gps_latency,
             };
             match persist::flash::write(&mut cfg_flash, &marker) {
                 Ok(()) => defmt::info!("persist-selftest: marker written OK"),
@@ -742,7 +744,7 @@ async fn main(spawner: Spawner) {
     // drop the driver and bitbang SCL to unstick the bus when the STM32
     // I2C peripheral latches BUSY/ARLO — observed mid-run in the field.
     spawner.spawn(baro_task(p.I2C2, p.PB10, p.PB11)).unwrap();
-    spawner.spawn(pos_kf_task()).unwrap();
+    spawner.spawn(pos_kf_task(config.gps_latency)).unwrap();
 
     // ---- Configure and spawn the GPS task ----
     // GPS on USART1 TX=PA9 RX=PA10. SERIAL1 / T1+R1 pads — the board's
@@ -1169,12 +1171,12 @@ async fn persist_task(
                     merge_cal(&mut stored, cal);
                     save(&mut flash, &stored, "CAL");
                 }
-                Either::Second(ms) => {
+                Either::Second(saved) => {
                     // The erase masks interrupts: never while armed.
                     if ARMED_FLAG.load(core::sync::atomic::Ordering::Relaxed) {
                         defmt::warn!("persist: GPS latency save skipped (armed)");
                     } else {
-                        stored.gps_latency_ms = Some(ms);
+                        stored.gps_latency = Some(saved);
                         save(&mut flash, &stored, "GPS latency");
                     }
                 }
@@ -1188,12 +1190,12 @@ async fn persist_task(
                     merge_cal(&mut stored, cal);
                     save(&mut flash, &stored, "CAL");
                 }
-                Either3::Second(ms) => {
+                Either3::Second(saved) => {
                     // The erase masks interrupts: never while armed.
                     if ARMED_FLAG.load(core::sync::atomic::Ordering::Relaxed) {
                         defmt::warn!("persist: GPS latency save skipped (armed)");
                     } else {
-                        stored.gps_latency_ms = Some(ms);
+                        stored.gps_latency = Some(saved);
                         save(&mut flash, &stored, "GPS latency");
                     }
                 }
@@ -1267,6 +1269,14 @@ async fn gps_task(
     let mut announced_ubx = false;
     // Whatever was last published, whichever parser produced it.
     let mut last_pub: Option<drivers::nmea::GpsData> = None;
+    // Receiver signature for the stored GPS latency (persist::record::
+    // GpsSignature). The chip ID is polled once, after the first record;
+    // a receiver that has not answered within ID_WAIT is taken to have
+    // none (NMEA-only parts, or a u-blox with UBX output off).
+    const ID_WAIT: Duration = Duration::from_secs(3);
+    let mut signature = drivers::gps_adapt::SignatureBuilder::new(baud);
+    let mut id_polled_at: Option<Instant> = None;
+    let mut signature_sent = false;
 
     defmt::info!("GPS task started (UBX preferred, NMEA fallback)");
 
@@ -1285,9 +1295,17 @@ async fn gps_task(
                     // UBX first. A NAV-PVT carries everything the four
                     // NMEA sentences carry between them, so when one
                     // lands it publishes a complete record on its own.
-                    if ubx_parser.push_byte(byte).is_some() && ubx_parser.data.updated {
+                    let ubx_msg = ubx_parser.push_byte(byte);
+                    if ubx_msg == Some(drivers::ubx::MsgType::SecUniqid) {
+                        if let Some((id, n)) = ubx_parser.unique_id {
+                            signature.on_unique_id(id, n);
+                        }
+                        continue;
+                    }
+                    if ubx_msg == Some(drivers::ubx::MsgType::NavPvt) && ubx_parser.data.updated {
                         ubx_count += 1;
                         let g = drivers::gps_adapt::ubx_to_nmea(&ubx_parser.data);
+                        signature.on_record(persist::record::GPS_PROTOCOL_UBX, g.epoch_ms, g.epoch_wrap_ms);
                         GPS_DATA.signal(g);
                         GPS_DATA_FOR_KF.signal(g);
                         last_pub = Some(g);
@@ -1309,6 +1327,11 @@ async fn gps_task(
                         if announced_ubx {
                             continue;
                         }
+                        signature.on_record(
+                            persist::record::GPS_PROTOCOL_NMEA,
+                            parser.data.epoch_ms,
+                            parser.data.epoch_wrap_ms,
+                        );
                         GPS_DATA.signal(parser.data);
                         // Second consumer: `pos_kf_task` needs GPS
                         // updates too and can't share a single-shot
@@ -1320,6 +1343,29 @@ async fn gps_task(
                             announced_first = true;
                         }
                         last_pub = Some(parser.data);
+                    }
+                }
+
+                // Receiver identification: poll the chip ID after the first
+                // record, publish the signature once it is complete.
+                if last_pub.is_some() && id_polled_at.is_none() {
+                    let mut f = [0u8; 8];
+                    let n = drivers::ubx::poll_unique_id(&mut f);
+                    let _ = tx.write(&f[..n]).await;
+                    id_polled_at = Some(Instant::now());
+                }
+                if !signature_sent {
+                    let wait_over = id_polled_at.is_some_and(|t| t.elapsed() >= ID_WAIT);
+                    if let Some(sig) = signature.finish(wait_over) {
+                        GPS_SIGNATURE.signal(sig);
+                        signature_sent = true;
+                        defmt::info!(
+                            "GPS: receiver signature protocol {=u8}, {=u32} baud, {=u16} ms interval, chip ID {=[u8]:02x}",
+                            sig.protocol,
+                            sig.baud,
+                            sig.interval_ms,
+                            &sig.id[..sig.id_len as usize],
+                        );
                     }
                 }
 
@@ -2149,7 +2195,7 @@ async fn mekf_task() {
                                 mag_calibrated: true,
                                 // Not written: persist_task merges only
                                 // the calibration fields.
-                                gps_latency_ms: None,
+                                gps_latency: None,
                             };
                             CAL_SAVE.signal(cfg);
                             defmt::info!(
@@ -2318,7 +2364,7 @@ async fn mekf_task() {
 //     SPL06 is reliable enough to drop that coupling.
 
 #[embassy_executor::task]
-async fn pos_kf_task() {
+async fn pos_kf_task(stored_latency: Option<(u16, persist::record::GpsSignature)>) {
     use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 
     const HZ: u64 = 100;
@@ -2450,29 +2496,27 @@ async fn pos_kf_task() {
     // altitude). Altitudes are fed only while armed and under
     // LATENCY_MAX_TILT_DEG, where body z is close to vertical: in a tilt of
     // theta the body-z channel reads the vertical acceleration plus
-    // (T/m)(cos theta - 1), about -1.5 m/s² at 30 deg. Starts from the
-    // latency stored by a previous flight.
+    // (T/m)(cos theta - 1), about -1.5 m/s² at 30 deg. A latency stored by
+    // a previous flight applies once gps_task has identified the receiver
+    // and only if it is the same one (gps_latency::stored_latency_for),
+    // and then only in part until confirmed (LatencyTracker).
     //
     // Storing: a flash sector erase runs with all interrupts masked for
     // its duration (embassy-stm32 critical section), stalling the 8 kHz
-    // chain. So a learned latency that differs from the stored one by at
-    // least LATENCY_SAVE_MIN_MS (above the estimate's 10 ms confidence
-    // bound, so noise does not rewrite flash every flight) is saved only
-    // after the aircraft has been disarmed and still (gyro and accel
-    // within the bounds below) for LATENCY_SAVE_STILL_S, never on the
-    // disarm itself, which may be a failsafe.
+    // chain. So a learned latency that gps_latency::should_store accepts
+    // is saved only after the aircraft has been disarmed and still (gyro
+    // and accel within the bounds below) for LATENCY_SAVE_STILL_S, never
+    // on the disarm itself, which may be a failsafe.
     const LATENCY_MAX_TILT_DEG: f32 = 25.0;
-    const LATENCY_SAVE_MIN_MS: u32 = 15;
     const LATENCY_SAVE_STILL_S: f32 = 10.0;
     const STILL_GYRO_DPS: f32 = 5.0;
     const STILL_ACCEL_G: f32 = 0.1;
     let cos_max_tilt = libm::cosf(LATENCY_MAX_TILT_DEG.to_radians());
-    let mut stored_latency_ms = STORED_GPS_LATENCY_MS.load(core::sync::atomic::Ordering::Relaxed);
-    let mut latency_save_pending: Option<u32> = None;
+    let mut stored_latency = stored_latency;
+    let mut gps_signature: Option<persist::record::GpsSignature> = None;
+    let mut latency_save_pending: Option<(u16, persist::record::GpsSignature)> = None;
     let mut still_disarmed_s: f32 = 0.0;
-    let mut latency = gps_latency::LatencyTracker::new(
-        (stored_latency_ms != u32::MAX).then(|| stored_latency_ms as f32 * 1e-3),
-    );
+    let mut latency = gps_latency::LatencyTracker::new(None);
     let mut latency_logged = false;
     let mut was_armed = false;
 
@@ -2711,6 +2755,20 @@ async fn pos_kf_task() {
         }
 
         // ---- GPS latency: publish, report, persist ----
+        if let Some(sig) = GPS_SIGNATURE.try_take() {
+            gps_signature = Some(sig);
+            let prior = gps_latency::stored_latency_for(stored_latency, &sig);
+            latency.set_prior(prior);
+            match (prior, stored_latency) {
+                (Some(p), _) => defmt::info!(
+                    "GPS latency: stored {=f32} ms applies to this receiver ({=f32} ms used until confirmed)",
+                    p * 1000.0,
+                    p * gps_latency::PRIOR_FRACTION * 1000.0,
+                ),
+                (None, Some(_)) => defmt::info!("GPS latency: stored value is for a different receiver or setup; not used"),
+                (None, None) => {}
+            }
+        }
         GPS_COMP_LATENCY_MS.store(
             libm::roundf(latency.latency_s() * 1000.0) as u32,
             core::sync::atomic::Ordering::Relaxed,
@@ -2725,10 +2783,10 @@ async fn pos_kf_task() {
             );
         }
         if was_armed && !armed_now {
-            if let Some(l) = latency.learned_s() {
-                let ms = (libm::roundf(l * 1000.0) as u32).min(u16::MAX as u32 - 1);
-                if stored_latency_ms == u32::MAX || ms.abs_diff(stored_latency_ms) >= LATENCY_SAVE_MIN_MS {
-                    latency_save_pending = Some(ms);
+            if let (Some(l), Some(sig)) = (latency.learned_s(), gps_signature) {
+                let ms = (libm::roundf(l * 1000.0) as u32).min(u16::MAX as u32 - 1) as u16;
+                if gps_latency::should_store(stored_latency, &sig, ms) {
+                    latency_save_pending = Some((ms, sig));
                 }
             }
         }
@@ -2741,10 +2799,10 @@ async fn pos_kf_task() {
                 && (a_g - 1.0).abs() < STILL_ACCEL_G
         });
         still_disarmed_s = if !armed_now && still { still_disarmed_s + DT } else { 0.0 };
-        if let (Some(ms), true) = (latency_save_pending, still_disarmed_s >= LATENCY_SAVE_STILL_S) {
+        if let (Some(save), true) = (latency_save_pending, still_disarmed_s >= LATENCY_SAVE_STILL_S) {
             latency_save_pending = None;
-            stored_latency_ms = ms;
-            LATENCY_SAVE.signal(ms as u16);
+            stored_latency = Some(save);
+            LATENCY_SAVE.signal(save);
         }
 
         // ---- Baro update (sensor-driven; None on non-25-Hz ticks) ----

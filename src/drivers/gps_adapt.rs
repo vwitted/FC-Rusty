@@ -129,6 +129,71 @@ fn heading_deg(vn: f32, ve: f32) -> f32 {
     }
 }
 
+/// Consecutive equal epoch intervals that fix the solution interval.
+const INTERVAL_REPEATS: u8 = 10;
+
+/// Assembles the receiver signature (persist::record::GpsSignature) from
+/// what the GPS task sees: the protocol in use, the UART baud, the
+/// solution interval (the epoch difference once it has repeated
+/// INTERVAL_REPEATS times), and the UBX-SEC-UNIQID chip ID if the
+/// receiver answers the poll.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SignatureBuilder {
+    sig: crate::persist::record::GpsSignature,
+    last_epoch: Option<u32>,
+    candidate_ms: u16,
+    repeats: u8,
+}
+
+impl SignatureBuilder {
+    pub fn new(baud: u32) -> Self {
+        let mut b = Self::default();
+        b.sig.baud = baud;
+        b
+    }
+
+    /// A published record: its protocol (GPS_PROTOCOL_*) and epoch.
+    pub fn on_record(&mut self, protocol: u8, epoch_ms: Option<u32>, wrap_ms: u32) {
+        if self.sig.protocol != protocol {
+            // A changeover (NMEA before UBX took over) restarts the interval.
+            self.sig.protocol = protocol;
+            self.sig.interval_ms = 0;
+            self.last_epoch = None;
+            self.repeats = 0;
+        }
+        let Some(e) = epoch_ms else { return };
+        if self.last_epoch == Some(e) {
+            return;
+        }
+        if let Some(p) = self.last_epoch {
+            let d = crate::drivers::nmea::epoch_delta_s(p, e, wrap_ms)
+                .map_or(0, |s| libm::roundf(s * 1000.0) as u16);
+            if d != 0 && d == self.candidate_ms {
+                self.repeats = self.repeats.saturating_add(1);
+                if self.repeats >= INTERVAL_REPEATS {
+                    self.sig.interval_ms = d;
+                }
+            } else {
+                self.candidate_ms = d;
+                self.repeats = 1;
+            }
+        }
+        self.last_epoch = Some(e);
+    }
+
+    pub fn on_unique_id(&mut self, id: [u8; 6], len: u8) {
+        self.sig.id = id;
+        self.sig.id_len = len.min(6);
+    }
+
+    /// The signature once protocol, baud and interval are known and the
+    /// chip ID has arrived or `id_wait_over` (no reply is expected from a
+    /// receiver that does not speak UBX).
+    pub fn finish(&self, id_wait_over: bool) -> Option<crate::persist::record::GpsSignature> {
+        (self.sig.is_known() && (self.sig.id_len > 0 || id_wait_over)).then_some(self.sig)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,4 +341,26 @@ mod tests {
         assert!(g.v_acc_m.is_some());
     }
 
+    #[test]
+    fn signature_needs_a_repeated_interval_and_the_id_or_its_timeout() {
+        use crate::persist::record::GPS_PROTOCOL_UBX;
+        let mut b = SignatureBuilder::new(115_200);
+        for k in 0..12u32 {
+            b.on_record(GPS_PROTOCOL_UBX, Some(1_000 + 100 * k), UBX_ITOW_WRAP_MS);
+            // Repeats of an epoch (several sentences per fix) are ignored.
+            b.on_record(GPS_PROTOCOL_UBX, Some(1_000 + 100 * k), UBX_ITOW_WRAP_MS);
+        }
+        let s = b.finish(true).expect("known");
+        assert_eq!((s.baud, s.interval_ms, s.id_len), (115_200, 100, 0));
+        assert!(b.finish(false).is_none(), "waits for the chip ID");
+        b.on_unique_id([9, 8, 7, 6, 5, 0], 5);
+        let s = b.finish(false).expect("with ID");
+        assert_eq!(&s.id[..5], &[9, 8, 7, 6, 5]);
+        // Too few intervals: unknown.
+        let mut c = SignatureBuilder::new(115_200);
+        for k in 0..5u32 {
+            c.on_record(GPS_PROTOCOL_UBX, Some(100 * k), UBX_ITOW_WRAP_MS);
+        }
+        assert!(c.finish(true).is_none());
+    }
 }

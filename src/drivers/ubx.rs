@@ -26,12 +26,14 @@ const MAX_FRAME: usize = 4 + MAX_PAYLOAD + 2;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MsgType {
     NavPvt,    // 0x01 0x07 — position, velocity, time
+    SecUniqid, // 0x27 0x03 — chip unique ID (poll reply)
 }
 
 impl MsgType {
     fn from_class_id(class: u8, id: u8) -> Option<Self> {
         match (class, id) {
             (0x01, 0x07) => Some(Self::NavPvt),
+            (0x27, 0x03) => Some(Self::SecUniqid),
             _ => None,
         }
     }
@@ -176,6 +178,11 @@ pub struct UbxParser {
     payload_len: u16,
     state: ParserState,
     pub data: GpsData,
+    /// Chip unique ID from the latest UBX-SEC-UNIQID reply: (bytes,
+    /// length). The payload is version (1 byte), reserved (3), then the
+    /// ID: 5 bytes on M8, 6 on later generations, so the ID is taken as
+    /// everything after the fourth byte, up to 6.
+    pub unique_id: Option<([u8; 6], u8)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -194,6 +201,7 @@ impl UbxParser {
             payload_len: 0,
             state: ParserState::WaitSync1,
             data: GpsData::new(),
+            unique_id: None,
         }
     }
 
@@ -281,6 +289,16 @@ impl UbxParser {
                     return None;
                 }
                 self.decode_nav_pvt();
+            }
+            MsgType::SecUniqid => {
+                if !(5..=10).contains(&plen) {
+                    return None;
+                }
+                let p = &self.buf[4..4 + plen];
+                let mut id = [0u8; 6];
+                let n = plen - 4;
+                id[..n].copy_from_slice(&p[4..plen]);
+                self.unique_id = Some((id, n as u8));
             }
         }
 
@@ -408,6 +426,11 @@ pub fn build_frame(out: &mut [u8], class: u8, id: u8, payload: &[u8]) -> usize {
 /// Build a UBX poll request (empty payload) to request a specific message.
 pub fn poll_msg(out: &mut [u8], class: u8, id: u8) -> usize {
     build_frame(out, class, id, &[])
+}
+
+/// Poll for UBX-SEC-UNIQID, the chip's unique ID (8 bytes).
+pub fn poll_unique_id(out: &mut [u8]) -> usize {
+    poll_msg(out, 0x27, 0x03)
 }
 
 // ---- Boot-time configuration ----
@@ -1145,6 +1168,32 @@ mod tests {
         assert_eq!(parser.data.second, 45);
         assert!(parser.data.time_valid);
         assert!(parser.data.updated);
+    }
+
+    /// SEC-UNIQID replies of both generations: M8 (5-byte ID, payload 9)
+    /// and later (6-byte ID, payload 10). Neither touches the fix data.
+    #[test]
+    fn sec_uniqid_reply_sets_the_chip_id() {
+        for (payload, want) in [
+            (&[1u8, 0, 0, 0, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5][..], &[0xA1u8, 0xB2, 0xC3, 0xD4, 0xE5][..]),
+            (&[2u8, 0, 0, 0, 1, 2, 3, 4, 5, 6][..], &[1u8, 2, 3, 4, 5, 6][..]),
+        ] {
+            let mut parser = UbxParser::new();
+            let frame = make_frame(0x27, 0x03, payload);
+            let mut got = None;
+            for &b in &frame {
+                if let Some(m) = parser.push_byte(b) {
+                    got = Some(m);
+                }
+            }
+            assert_eq!(got, Some(MsgType::SecUniqid));
+            let (id, n) = parser.unique_id.unwrap();
+            assert_eq!(&id[..n as usize], want);
+            assert!(!parser.data.updated);
+        }
+        let mut out = [0u8; 8];
+        assert_eq!(poll_unique_id(&mut out), 8);
+        assert_eq!(&out[..6], &[0xB5, 0x62, 0x27, 0x03, 0, 0]);
     }
 
     #[test]

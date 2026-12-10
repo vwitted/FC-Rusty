@@ -391,6 +391,14 @@ impl AltitudeRate {
 pub const ALT_BASELINE_S: f32 = 1.0;
 /// Arrival offsets averaged before the velocity-path latency is reported.
 const OFFSET_MIN_SAMPLES: u32 = 20;
+/// Fraction of a stored latency used until the estimate confirms it.
+/// Over-estimating the latency costs more than under-estimating it
+/// (sim-eval, ITERATIONS 27b), and a stored value may be stale.
+pub const PRIOR_FRACTION: f32 = 0.5;
+/// A stored latency is dropped once the running estimate lies this many
+/// standard errors below it, after PRIOR_CHECK_MIN_FIXES fixes.
+const PRIOR_CHECK_SIGMAS: f32 = 3.0;
+const PRIOR_CHECK_MIN_FIXES: u32 = 30;
 
 /// GPS latency for the GPS compensation, from the vertical channel alone:
 /// the raw body-z specific force (no attitude estimate, so no loop through
@@ -403,8 +411,10 @@ const OFFSET_MIN_SAMPLES: u32 = 20;
 /// and arrive at different times; the mean arrival difference for equal
 /// epochs is measured and added.
 ///
-/// Until the estimate is confident a stored value (the last flight's,
-/// from flash) stands in; with none, the latency is taken as zero.
+/// Until the estimate is confident, PRIOR_FRACTION of a stored value (the
+/// last flight's, from flash, for the same receiver) stands in; with none,
+/// the latency is taken as zero. A stored value the running estimate
+/// contradicts is dropped.
 #[derive(Debug, Clone, Copy)]
 pub struct LatencyTracker {
     est: GpsLatencyEstimator,
@@ -420,6 +430,7 @@ pub struct LatencyTracker {
     offset_ticks: f32,
     offset_n: u32,
     prior_s: Option<f32>,
+    prior_fraction: f32,
 }
 
 impl LatencyTracker {
@@ -435,7 +446,23 @@ impl LatencyTracker {
             offset_ticks: 0.0,
             offset_n: 0,
             prior_s,
+            prior_fraction: PRIOR_FRACTION,
         }
+    }
+
+    /// Set or clear the stored latency (known once the receiver has been
+    /// identified, after boot).
+    pub fn set_prior(&mut self, prior_s: Option<f32>) {
+        self.prior_s = prior_s;
+    }
+
+    pub fn set_prior_fraction(&mut self, f: f32) {
+        self.prior_fraction = f;
+    }
+
+    /// The stored latency still in use, s.
+    pub fn prior_s(&self) -> Option<f32> {
+        self.prior_s
     }
 
     /// Once per estimator tick (TICK_S), with this tick's mean body-z
@@ -474,6 +501,7 @@ impl LatencyTracker {
             let dt = if since.is_finite() && (since - interval).abs() < 0.5 * interval { interval } else { f32::INFINITY };
             self.est.on_fix([0.0, 0.0, vd], dt);
             self.since_est_fix = Some(0);
+            self.check_prior();
         }
     }
 
@@ -502,6 +530,19 @@ impl LatencyTracker {
         }
     }
 
+    /// Drop the stored latency if the running estimate (velocity path:
+    /// plus the arrival offset where known) lies clearly below it.
+    fn check_prior(&mut self) {
+        let (Some(prior), Some((l, se))) = (self.prior_s, self.est.raw()) else { return };
+        if self.est.fixes() < PRIOR_CHECK_MIN_FIXES || !se.is_finite() {
+            return;
+        }
+        let off = if self.offset_n >= OFFSET_MIN_SAMPLES { self.offset_ticks * TICK_S } else { 0.0 };
+        if l + off + PRIOR_CHECK_SIGMAS * se < prior {
+            self.prior_s = None;
+        }
+    }
+
     /// Altitude-path latency, s, once confident.
     pub fn measured_s(&self) -> Option<f32> {
         self.est.latency_s()
@@ -517,7 +558,7 @@ impl LatencyTracker {
     /// The latency the compensation uses: learned, else the stored prior,
     /// else zero.
     pub fn latency_s(&self) -> f32 {
-        self.learned_s().or(self.prior_s).unwrap_or(0.0)
+        self.learned_s().or(self.prior_s.map(|p| p * self.prior_fraction)).unwrap_or(0.0)
     }
 
     pub fn raw(&self) -> Option<(f32, f32)> {
@@ -526,6 +567,39 @@ impl LatencyTracker {
 
     pub fn offset_s(&self) -> Option<f32> {
         (self.offset_n >= OFFSET_MIN_SAMPLES).then(|| self.offset_ticks * TICK_S)
+    }
+}
+
+/// A learned latency that differs from the stored one by less than this
+/// is not written (above the estimate's 10 ms confidence bound, so noise
+/// does not rewrite flash every flight).
+pub const SAVE_MIN_DIFF_MS: u16 = 15;
+
+/// The stored latency, s, if it was learned with this receiver.
+pub fn stored_latency_for(
+    stored: Option<(u16, crate::persist::record::GpsSignature)>,
+    now: &crate::persist::record::GpsSignature,
+) -> Option<f32> {
+    match stored {
+        Some((ms, sig)) if now.is_known() && sig == *now => Some(ms as f32 * 1e-3),
+        _ => None,
+    }
+}
+
+/// Whether a learned latency should be written: the receiver is
+/// identified, and nothing is stored for it or the stored value differs
+/// by at least SAVE_MIN_DIFF_MS.
+pub fn should_store(
+    stored: Option<(u16, crate::persist::record::GpsSignature)>,
+    now: &crate::persist::record::GpsSignature,
+    learned_ms: u16,
+) -> bool {
+    if !now.is_known() {
+        return false;
+    }
+    match stored {
+        Some((ms, sig)) if sig == *now => ms.abs_diff(learned_ms) >= SAVE_MIN_DIFF_MS,
+        _ => true,
     }
 }
 
@@ -657,7 +731,7 @@ mod tests {
     #[test]
     fn tracker_learns_the_velocity_path_latency() {
         let mut tr = LatencyTracker::new(Some(0.1));
-        assert_eq!(tr.latency_s(), 0.1);
+        assert_eq!(tr.latency_s(), 0.1 * PRIOR_FRACTION);
         let (lat, off) = (15usize, 3usize);
         let (mut v, mut h) = (0.0f32, 50.0f32);
         let mut hist = [0.0f32; 64];
@@ -686,6 +760,54 @@ mod tests {
         assert!((tr.offset_s().unwrap() - 0.03).abs() < 1e-4, "{:?}", tr.offset_s());
         assert!((got - 0.18).abs() < 0.015, "{got} {:?}", tr.raw());
         assert_eq!(tr.latency_s(), got);
+    }
+
+    /// A stored latency far above the truth is dropped by the running
+    /// estimate before it becomes confident; one near the truth is kept.
+    #[test]
+    fn a_contradicted_prior_is_dropped() {
+        for (prior, kept) in [(0.4f32, false), (0.16, true)] {
+            let mut tr = LatencyTracker::new(Some(prior));
+            let lat = 15usize;
+            let (mut v, mut h) = (0.0f32, 50.0f32);
+            let mut hist = [0.0f32; 64];
+            let mut dropped_at = None;
+            for k in 0..3000usize {
+                let t = k as f32 * TICK_S;
+                let a = 3.0 * libm::sinf(0.9 * t) + 1.5 * libm::sinf(2.3 * t + 0.4);
+                v += a * TICK_S;
+                h -= v * TICK_S;
+                hist[k % 64] = h;
+                tr.tick(a - crate::attitude_mekf::G_MPS2);
+                if k >= lat && (k - lat) % 10 == 0 {
+                    let hm = libm::roundf(hist[(k - lat) % 64] * 10.0) / 10.0;
+                    tr.on_altitude(hm, ((k - lat) * 10) as u32, 86_400_000);
+                    tr.on_velocity(((k - lat) * 10) as u32);
+                    if dropped_at.is_none() && tr.prior_s().is_none() {
+                        dropped_at = Some(t);
+                    }
+                }
+            }
+            assert_eq!(tr.prior_s().is_some(), kept, "prior {prior}: dropped at {dropped_at:?}");
+        }
+    }
+
+    #[test]
+    fn stored_latency_applies_only_to_the_same_receiver() {
+        use crate::persist::record::{GpsSignature, GPS_PROTOCOL_NMEA, GPS_PROTOCOL_UBX};
+        let a = GpsSignature { protocol: GPS_PROTOCOL_UBX, baud: 115_200, interval_ms: 100, id: [1, 2, 3, 4, 5, 0], id_len: 5 };
+        let other_chip = GpsSignature { id: [1, 2, 3, 4, 6, 0], ..a };
+        let other_baud = GpsSignature { baud: 38_400, ..a };
+        let nmea = GpsSignature { protocol: GPS_PROTOCOL_NMEA, id_len: 0, id: [0; 6], ..a };
+        assert_eq!(stored_latency_for(Some((180, a)), &a), Some(0.18));
+        for s in [other_chip, other_baud, nmea, GpsSignature::default()] {
+            assert_eq!(stored_latency_for(Some((180, a)), &s), None);
+        }
+        assert!(!should_store(None, &GpsSignature::default(), 180));
+        assert!(should_store(None, &a, 180));
+        assert!(!should_store(Some((180, a)), &a, 190));
+        assert!(should_store(Some((180, a)), &a, 195));
+        assert!(should_store(Some((180, a)), &other_chip, 181));
     }
 
     #[test]

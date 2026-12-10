@@ -207,6 +207,7 @@ fn apply_param(p: &mut EstParams, k: &str, v: &Val) -> bool {
         "est.latency_alt_baseline_s" => p.latency_alt_baseline_s = x(),
         "est.comp_delay_d0_windows" => p.comp_delay_d0_windows = x() as u32,
         "est.latency_prior_s" => p.latency_prior_s = x(),
+        "est.latency_prior_fraction" => p.latency_prior_fraction = x(),
         "est.comp_delay_source" => {
             p.comp_delay_source = match x() as u32 {
                 0 => est_eval::DelaySource::None,

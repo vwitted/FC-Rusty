@@ -167,6 +167,9 @@ pub struct EstParams {
     /// gps_latency::LatencyTracker until its estimate is confident, s.
     /// Negative = none stored (first flight).
     pub latency_prior_s: f32,
+    /// Fraction of the stored latency used until confirmed
+    /// (gps_latency::PRIOR_FRACTION).
+    pub latency_prior_fraction: f32,
 }
 
 /// Where the latency part of the compensation delay comes from.
@@ -217,6 +220,7 @@ impl EstParams {
             comp_delay_d0_windows: crate::gps_accel::COMP_D0_WINDOWS as u32,
             comp_delay_source: DelaySource::Estimate,
             latency_prior_s: -1.0,
+            latency_prior_fraction: crate::gps_latency::PRIOR_FRACTION,
         }
     }
 }
@@ -599,6 +603,7 @@ pub fn run_traced(
     let mut accel_dec = AccelDecimator::new();
     let mut comp = crate::gps_accel::DelayedCompensation::new();
     let mut tracker = LatencyTracker::new((p.latency_prior_s >= 0.0).then_some(p.latency_prior_s));
+    tracker.set_prior_fraction(p.latency_prior_fraction);
     let mut a_kf = [0.0f32; 3];
     let mut clipped_in_window = false;
     let mut kf_coast = false;

@@ -202,6 +202,10 @@ d`).
    1.13 -> 0.83 (0.65 with a stored latency). Accepted by the user
    against the acceptance rule: accel_sign_x/y +2.5 %, held-out
    gyro_sign_z divergences 6 -> 8 of 8. Not run on hardware.
+   The stored latency is keyed on a receiver signature (protocol, baud,
+   solution interval, UBX-SEC-UNIQID chip ID where the receiver answers),
+   used at half weight until the in-flight estimate confirms it, and
+   dropped if the estimate contradicts it (ITERATIONS 27c).
 
 5. **Interrupt-executor split (2026-11-18). Compiled; not bench-tested.**
    The IMU read, `mekf_task` and `control_loop` run on an
