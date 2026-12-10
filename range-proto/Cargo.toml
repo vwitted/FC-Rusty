@@ -1,0 +1,22 @@
+[package]
+name = "range-proto"
+version = "0.1.0"
+rust-version = "1.85.0"
+edition = "2024"
+license = "MIT"
+description = "Rangefinder protocols shared by the flight controller and the range module: sensor parsers (PTGC-12X, TFmini Plus) and the module-to-FC link frame."
+
+[lib]
+name = "range_proto"
+path = "src/lib.rs"
+
+# no_std and dependency-light so that the flight controller, the range-module
+# firmware and host tests all build it unchanged.
+[dependencies]
+libm = "0.2"
+defmt = { version = "0.3", optional = true }
+
+[features]
+default = []
+# Derive defmt::Format on the public types, for firmware logging.
+defmt = ["dep:defmt"]

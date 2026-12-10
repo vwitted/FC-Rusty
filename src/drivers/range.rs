@@ -14,23 +14,10 @@
 //     consumer can tell "no return" (link alive) from "nothing arriving"
 //     (link dead: no samples at all).
 
-/// Which physical sensor produced the reading.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "firmware", derive(defmt::Format))]
-pub enum RangeSource {
-    Ptgc12x,
-}
-
-/// Outcome of one measurement.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "firmware", derive(defmt::Format))]
-pub enum RangeReading {
-    /// A valid range with its 1-sigma uncertainty.
-    Valid { range_m: f32, sigma_m: f32 },
-    /// The sensor answered but had no usable return (no target, out of
-    /// range, or below minimum range; the PTGC-12X does not say which).
-    NoReturn,
-}
+// `RangeSource` and `RangeReading` are defined in the shared `range-proto`
+// crate so the range module and the FC agree on them; source ids are the
+// ones carried on the module link.
+pub use range_proto::{RangeReading, RangeSource};
 
 /// One range measurement.
 #[cfg(feature = "firmware")]

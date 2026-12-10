@@ -5,6 +5,13 @@ rust-version= "1.85.0"
 edition = "2024"
 license = "MIT"
 
+# The flight controller is the root package. Cargo commands run from the
+# repo root act on it alone unless `-p <member>` is given, so the FC build,
+# test and Renode commands are unchanged.
+#   range-proto   no_std rangefinder protocols shared with the range module
+[workspace]
+members = ["range-proto"]
+
 [lib]
 name = "fc_rusty"
 path = "src/lib.rs"
@@ -58,6 +65,7 @@ firmware = [
     "dep:critical-section",
     "dep:panic-probe",
     "dep:static_cell",
+    "range-proto/defmt",
 ]
 
 # Bench motor-test firmware (see docs/superpowers/specs/2026-06-21-dshot-motor-test-design.md).
@@ -120,6 +128,9 @@ libm = "0.2"
 # crate instead. Its `std` feature is opt-in (`default = []`), so this is
 # already a no_std build.
 tinympc-rs = "0.2.0"
+
+# Rangefinder protocols (PTGC-12X, TFmini Plus, range-module link frame).
+range-proto = { path = "range-proto" }
 
 # ---- Firmware-only dependencies (optional) ----
 # Pulled in by the "firmware" feature. All marked optional = true.
