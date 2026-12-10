@@ -2177,10 +2177,10 @@ async fn pos_kf_task() {
     // 0 until a mount exists (the PTGC-12X cannot measure below 5 m).
     const RANGE_BORESIGHT_BODY: [f32; 3] = [0.0, 0.0, 1.0];
     const RANGE_GROUND_READING_M: f32 = 0.0;
-    // Height above ground is published as valid while a range was fused
-    // within this time and the estimate's 1σ is under this bound.
-    const HAGL_VALID_AGE_S: f32 = 1.0;
-    const HAGL_VALID_SIGMA_M: f32 = 1.0;
+    // Height above ground is published as fresh while a range was fused
+    // within this time. Precision is not judged here: each consumer gates
+    // on `hagl_sigma_m` (control/modes.rs, `PosEstimate::hagl_within`).
+    const HAGL_FRESH_AGE_S: f32 = 1.0;
     let mut range_fused_sec: u32 = 0;
     let mut range_rejected_sec: u32 = 0;
 
@@ -2587,7 +2587,7 @@ async fn pos_kf_task() {
             arm_origin_seq,
             hagl_m: kf.height_above_ground().0,
             hagl_sigma_m: kf.height_above_ground().1,
-            hagl_valid: kf.hagl_valid(HAGL_VALID_AGE_S, HAGL_VALID_SIGMA_M),
+            hagl_fresh: kf.range_age_s() <= HAGL_FRESH_AGE_S,
         };
         POS_ESTIMATE.signal(est);
 
@@ -2623,14 +2623,14 @@ async fn pos_kf_task() {
                     gps_vel_fuses_sec,
                 );
             }
-            if range_fused_sec + range_rejected_sec > 0 || est.hagl_valid {
+            if range_fused_sec + range_rejected_sec > 0 || est.hagl_fresh {
                 defmt::info!(
-                    "PosKF range: {} fused {} rejected /s | hagl={=f32}m (1s {=f32}m, valid={}) baro_err={=f32}m",
+                    "PosKF range: {} fused {} rejected /s | hagl={=f32}m (1s {=f32}m, fresh={}) baro_err={=f32}m",
                     range_fused_sec,
                     range_rejected_sec,
                     est.hagl_m,
                     est.hagl_sigma_m,
-                    est.hagl_valid,
+                    est.hagl_fresh,
                     kf.baro_bias(),
                 );
             }

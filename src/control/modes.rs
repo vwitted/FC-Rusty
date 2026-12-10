@@ -87,10 +87,15 @@ pub const FAILSAFE_BLIND_THROTTLE_FRAC: f32 = 0.9;
 
 // ---- Landing (Land mode, GPS-home auto-land, FailsafeLand) ----
 //
-// With a valid height above ground (PosEstimate::hagl_valid) every landing
-// path slows for the final metres and detects touchdown from height above
-// ground, vertical speed and thrust together. Without it, each path falls
-// back to its altitude-above-arm-point floor, which is only right when the
+// Height above ground comes from whatever rangefinder is fitted; the FC
+// does not know or care which. Each decision gates on the estimate's
+// freshness and 1-sigma against the precision IT needs
+// (`PosEstimate::hagl_within`), so a coarse sensor can serve the slow-down
+// but never the touchdown decision. With a precise enough estimate every
+// landing path slows for the final metres and detects touchdown from
+// height above ground, vertical speed and thrust together. Otherwise each
+// decision falls back to its behaviour without a rangefinder: no slow-down,
+// and the altitude-above-arm-point floor, which is only right when the
 // landing site is level with the take-off site.
 
 /// Land-mode descent rate above `LAND_SLOW_HAGL_M`, m/s.
@@ -99,6 +104,14 @@ pub const LAND_DESCENT_RATE_MPS: f32 = 0.7;
 pub const LAND_FINAL_RATE_MPS: f32 = 0.3;
 /// Height above ground below which the final rate applies, m.
 pub const LAND_SLOW_HAGL_M: f32 = 3.0;
+/// Largest height-above-ground 1-sigma trusted for the final slow-down
+/// (and the soft floor), m: a tenth of `LAND_SLOW_HAGL_M`.
+pub const LAND_SLOW_MAX_SIGMA_M: f32 = 0.3;
+/// Largest height-above-ground 1-sigma trusted for touchdown detection, m:
+/// a third of `LAND_TOUCHDOWN_HAGL_M`, so the vehicle is within a 3-sigma
+/// band of the ground when it disarms. Excludes e.g. the PTGC-12X's
+/// ~0.35 m.
+pub const LAND_TOUCHDOWN_MAX_SIGMA_M: f32 = 0.1;
 /// Touchdown: height above ground below this, m ...
 pub const LAND_TOUCHDOWN_HAGL_M: f32 = 0.3;
 /// ... and |vertical speed| below this, m/s ...
@@ -206,11 +219,20 @@ pub struct PosEstimate {
     pub arm_origin_seq: u32,
     /// Vertical height of the vehicle above the ground (m), from the
     /// rangefinder-aided PosKF, and its 1σ. Meaningful only when
-    /// `hagl_valid`: a range was fused recently and the estimate is tight.
-    /// Without a rangefinder it is never valid.
+    /// `hagl_fresh` (a range was fused recently); without a rangefinder it
+    /// is never fresh. Consumers gate on the 1σ they need through
+    /// `hagl_within`, never on which sensor produced it.
     pub hagl_m: f32,
     pub hagl_sigma_m: f32,
-    pub hagl_valid: bool,
+    pub hagl_fresh: bool,
+}
+
+impl PosEstimate {
+    /// Height above ground if it is fresh and its 1σ is at most
+    /// `max_sigma_m`; `None` otherwise.
+    pub fn hagl_within(&self, max_sigma_m: f32) -> Option<f32> {
+        (self.hagl_fresh && self.hagl_sigma_m <= max_sigma_m).then_some(self.hagl_m)
+    }
 }
 
 /// Seconds without a good, new GPS position fix after which the GPS
@@ -787,18 +809,20 @@ fn navigate_home(
 }
 
 /// Descent rate for a landing path: `base`, slowed to the final rate once
-/// a valid height above ground is under `LAND_SLOW_HAGL_M`.
+/// height above ground (1σ <= `LAND_SLOW_MAX_SIGMA_M`) is under
+/// `LAND_SLOW_HAGL_M`.
 pub fn landing_rate(est: &PosEstimate, base: f32) -> f32 {
-    if est.hagl_valid && est.hagl_m < LAND_SLOW_HAGL_M {
+    if est.hagl_within(LAND_SLOW_MAX_SIGMA_M).is_some_and(|h| h < LAND_SLOW_HAGL_M) {
         LAND_FINAL_RATE_MPS.min(base)
     } else {
         base
     }
 }
 
-/// Has a landing finished? With a valid height above ground: low, still,
-/// and the ground taking weight, continuously for `LAND_TOUCHDOWN_HOLD_S`.
-/// Without one: altitude above the arm point under `legacy_floor_m`.
+/// Has a landing finished? With height above ground at 1σ <=
+/// `LAND_TOUCHDOWN_MAX_SIGMA_M`: low, still, and the ground taking weight,
+/// continuously for `LAND_TOUCHDOWN_HOLD_S`. Otherwise: altitude above the
+/// arm point under `legacy_floor_m`.
 /// Call once per tick, after `st.current_thrust` is set.
 pub fn landing_complete(
     est: &PosEstimate,
@@ -807,8 +831,8 @@ pub fn landing_complete(
     dt: f32,
     legacy_floor_m: f32,
 ) -> bool {
-    if est.hagl_valid {
-        let down = est.hagl_m < LAND_TOUCHDOWN_HAGL_M
+    if let Some(hagl) = est.hagl_within(LAND_TOUCHDOWN_MAX_SIGMA_M) {
+        let down = hagl < LAND_TOUCHDOWN_HAGL_M
             && libm::fabsf(est.vz_up) < LAND_TOUCHDOWN_VZ_MPS
             && st.current_thrust < LAND_TOUCHDOWN_THRUST_FRAC * hover_throttle;
         st.touchdown_s = if down { st.touchdown_s + dt } else { 0.0 };
@@ -821,11 +845,11 @@ pub fn landing_complete(
 
 /// Soft floor: cap a stick-commanded vertical rate (m/s, positive up) so
 /// descent slows near the ground. Climb is never limited, and nothing is
-/// capped without a valid height above ground.
+/// capped without a height above ground at 1σ <= `LAND_SLOW_MAX_SIGMA_M`.
 pub fn soft_floor_rate(est: Option<PosEstimate>, rate: f32) -> f32 {
-    match est {
-        Some(e) if e.hagl_valid && rate < 0.0 => {
-            let cap = (SOFT_FLOOR_RATE_PER_M * e.hagl_m.max(0.0)).max(SOFT_FLOOR_MIN_RATE_MPS);
+    match est.and_then(|e| e.hagl_within(LAND_SLOW_MAX_SIGMA_M)) {
+        Some(hagl) if rate < 0.0 => {
+            let cap = (SOFT_FLOOR_RATE_PER_M * hagl.max(0.0)).max(SOFT_FLOOR_MIN_RATE_MPS);
             rate.max(-cap)
         }
         _ => rate,
@@ -1453,7 +1477,7 @@ mod tests {
     // ---- Landing with height above ground ----
 
     fn hagl(h: f32) -> PosEstimate {
-        PosEstimate { hagl_m: h, hagl_sigma_m: 0.1, hagl_valid: true, ..est() }
+        PosEstimate { hagl_m: h, hagl_sigma_m: 0.1, hagl_fresh: true, ..est() }
     }
 
     #[test]
@@ -1524,7 +1548,45 @@ mod tests {
     fn landing_slows_for_the_final_metres() {
         assert_eq!(landing_rate(&hagl(10.0), 0.7), 0.7);
         assert_eq!(landing_rate(&hagl(2.0), 0.7), LAND_FINAL_RATE_MPS);
-        assert_eq!(landing_rate(&PosEstimate { hagl_valid: false, ..hagl(2.0) }, 0.7), 0.7);
+        assert_eq!(landing_rate(&PosEstimate { hagl_fresh: false, ..hagl(2.0) }, 0.7), 0.7);
+    }
+
+    /// Each decision takes height above ground only at the precision it
+    /// needs, whatever sensor produced it.
+    #[test]
+    fn decisions_gate_on_hagl_sigma() {
+        let sigma = |s: f32, h: f32| PosEstimate { hagl_sigma_m: s, ..hagl(h) };
+        // Slow-down: up to LAND_SLOW_MAX_SIGMA_M.
+        assert_eq!(landing_rate(&sigma(LAND_SLOW_MAX_SIGMA_M, 2.0), 0.7), LAND_FINAL_RATE_MPS);
+        assert_eq!(landing_rate(&sigma(0.35, 2.0), 0.7), 0.7);
+        // Soft floor: same bound.
+        assert_eq!(soft_floor_rate(Some(sigma(0.25, 2.0)), -2.0), -1.0);
+        assert_eq!(soft_floor_rate(Some(sigma(0.35, 2.0)), -2.0), -2.0);
+
+        // Touchdown: a PTGC-grade estimate (~0.35 m) reading 0.1 m on
+        // ground 5 m above the take-off point must not finish the landing;
+        // it falls back to the altitude floor, which is not reached.
+        let ticks = 2 * libm::roundf(LAND_TOUCHDOWN_HOLD_S / DT) as usize;
+        let coarse = PosEstimate { altitude_up: 5.0, vz_up: 0.0, ..sigma(0.35, 0.1) };
+        let mut st = state();
+        st.current_thrust = 0.5 * HOVER;
+        for _ in 0..ticks {
+            assert!(!landing_complete(&coarse, &mut st, HOVER, DT, 0.3));
+        }
+        // Between the bounds (0.2 m): slows, but touchdown still uses the
+        // altitude floor.
+        let mid = PosEstimate { altitude_up: 5.0, vz_up: 0.0, ..sigma(0.2, 0.1) };
+        assert_eq!(landing_rate(&mid, 0.7), LAND_FINAL_RATE_MPS);
+        let mut st = state();
+        st.current_thrust = 0.5 * HOVER;
+        for _ in 0..ticks {
+            assert!(!landing_complete(&mid, &mut st, HOVER, DT, 0.3));
+        }
+        // At LAND_TOUCHDOWN_MAX_SIGMA_M: touchdown from height above ground.
+        let fine = PosEstimate { altitude_up: 5.0, vz_up: 0.0, ..sigma(LAND_TOUCHDOWN_MAX_SIGMA_M, 0.1) };
+        let mut st = state();
+        st.current_thrust = 0.5 * HOVER;
+        assert!((0..ticks).any(|_| landing_complete(&fine, &mut st, HOVER, DT, 0.3)));
     }
 
     /// Landing on ground 5 m above the take-off point: altitude never gets
@@ -1575,7 +1637,7 @@ mod tests {
         assert_eq!(soft_floor_rate(Some(hagl(0.2)), -2.0), -SOFT_FLOOR_MIN_RATE_MPS);
         assert_eq!(soft_floor_rate(Some(hagl(10.0)), -2.0), -2.0);
         assert_eq!(soft_floor_rate(e, 2.0), 2.0, "climb is never capped");
-        assert_eq!(soft_floor_rate(Some(PosEstimate { hagl_valid: false, ..hagl(0.2) }), -2.0), -2.0);
+        assert_eq!(soft_floor_rate(Some(PosEstimate { hagl_fresh: false, ..hagl(0.2) }), -2.0), -2.0);
         assert_eq!(soft_floor_rate(None, -2.0), -2.0);
     }
 
