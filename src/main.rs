@@ -268,11 +268,16 @@ static GPS_DATA_FOR_KF: Signal<CriticalSectionRawMutex, GpsData> = Signal::new()
 /// Consumed by `pos_kf_task` to drive the position-KF `update_baro`.
 static BARO_DATA: Signal<CriticalSectionRawMutex, BaroSample> = Signal::new();
 
-/// Latest range measurement (see `drivers::range`) from `rangefinder_task`,
-/// valid or no-return. No consumer yet; the estimator integration (baro
-/// bias and terrain states) is the next step.
-static RANGE_DATA: Signal<CriticalSectionRawMutex, drivers::range::RangeSample> =
-    Signal::new();
+/// Range measurements (see `drivers::range`) from `rangefinder_task`, in
+/// arrival order, drained every tick by `pos_kf_task`. A queue rather than
+/// a latest-value Signal: with the range module, 100 Hz TFmini Plus
+/// samples would otherwise overwrite the ~3 Hz PTGC-12X ones. 16 deep is
+/// ~150 ms of module output; overflow drops new samples and is counted.
+static RANGE_DATA: embassy_sync::channel::Channel<
+    CriticalSectionRawMutex,
+    drivers::range::RangeSample,
+    16,
+> = embassy_sync::channel::Channel::new();
 
 /// Latest LIS2MDL magnetometer sample (body-frame, oriented). Signalled
 /// by the baro task at 100 Hz (the chip's continuous-mode ODR — the
@@ -1291,23 +1296,45 @@ async fn gps_task(
     }
 }
 
-// ---- PTGC-12X Rangefinder Task ----
-// Requests continuous mode, publishes every range reply (valid or
-// no-return) to RANGE_DATA as a `drivers::range::RangeSample` stamped with
-// its receive time, and logs only link transitions (see
-// `drivers::ptgc12x::LinkEvent`). While nothing is arriving, continuous
-// mode is re-requested every LRF_RETRY_MS: the module powers up idle, so
-// a module that boots after the FC, or is power-cycled, would otherwise
-// stay silent. A self-test frame means the module has just booted, so
-// the request is re-sent at once.
+// ---- Rangefinder Task (UART7) ----
+// UART7 carries one of two peers, detected from what arrives:
+//   - a PTGC-12X wired directly (`drivers::ptgc12x` frames), or
+//   - the range module (`range_proto::link` frames: valid readings from
+//     any of its sensors plus a 200 ms status frame).
+// Every byte goes to both decoders; neither decodes the other's frames
+// (range-proto test `foreign_protocols_never_decode`).
+//
+// Each reading becomes a `drivers::range::RangeSample` on the RANGE_DATA
+// queue, stamped with its receive time (and, from the module, its age).
+// The FC does not act on the source: the estimator fuses by sigma and age,
+// and control gates on the resulting height-above-ground sigma.
+//
+// Direct PTGC: continuous mode is requested at start, after a self-test,
+// and every LRF_RETRY_MS while quiet (the sensor powers up idle). These
+// requests stop once the module is detected, and resume if the module
+// falls silent. Only transitions are logged: link state, PTGC target
+// state, and module per-sensor health.
 //
 // Reads use a timeout because `read_until_idle` never returns on a dead
 // line, and silence must still be detected. A timeout that lands
-// mid-burst drops that burst; at 2-3 frames/s with 250 ms windows this
-// costs at most an occasional frame.
+// mid-burst drops that burst.
 
 const LRF_RETRY_MS: u64 = 2_000;
 const LRF_READ_WINDOW_MS: u64 = 250;
+
+#[derive(Clone, Copy, PartialEq, Eq, defmt::Format)]
+enum RangePeer {
+    Unknown,
+    DirectPtgc,
+    Module,
+}
+
+/// Queue a range sample for `pos_kf_task`; counts drops when full.
+fn queue_range(sample: drivers::range::RangeSample, drops: &mut u32) {
+    if RANGE_DATA.try_send(sample).is_err() {
+        *drops = drops.wrapping_add(1);
+    }
+}
 
 #[embassy_executor::task]
 async fn rangefinder_task(
@@ -1315,12 +1342,19 @@ async fn rangefinder_task(
     mut rx: UartRx<'static, embassy_stm32::mode::Async>,
 ) {
     use drivers::ptgc12x::{self as lrf, LinkEvent, LinkMonitor, Parser};
-    use drivers::range::{RangeSample, RangeSource};
+    use drivers::range::{RangeReading, RangeSample, RangeSource};
     use embassy_time::{with_timeout, Timer};
+    use range_proto::link::{self, Message, SensorHealth};
 
     let mut parser = Parser::new(false);
+    let mut decoder = link::Decoder::new();
     let mut mon = LinkMonitor::new(Instant::now().as_millis());
-    let mut buf = [0u8; 32];
+    let mut buf = [0u8; 64];
+
+    let mut peer = RangePeer::Unknown;
+    let mut last_module_msg: Option<Instant> = None;
+    let mut module_health = link::Status::default();
+    let mut drops: u32 = 0;
 
     // Line activity since the last good frame. Reported with silence
     // events: zero bytes points at wiring/power/ENABLE, bytes with
@@ -1333,17 +1367,22 @@ async fn rangefinder_task(
     let mut request_now = true;
     let mut seq: u16 = 0;
 
-    defmt::info!("Rangefinder task started (PTGC-12X on UART7, {} baud)", lrf::BAUD);
+    defmt::info!(
+        "Rangefinder task started (UART7, {} baud: direct PTGC-12X or range module)",
+        lrf::BAUD
+    );
 
     loop {
-        let retry_due = last_request
-            .map_or(true, |t| Instant::now() - t >= Duration::from_millis(LRF_RETRY_MS));
-        if request_now || (mon.is_quiet() && retry_due) {
-            if let Err(e) = tx.write(&lrf::encode_simple(lrf::cmd::CONTINUOUS)).await {
-                defmt::warn!("Rangefinder: TX error {:?}", e);
+        if peer != RangePeer::Module {
+            let retry_due = last_request
+                .map_or(true, |t| Instant::now() - t >= Duration::from_millis(LRF_RETRY_MS));
+            if request_now || (mon.is_quiet() && retry_due) {
+                if let Err(e) = tx.write(&lrf::encode_simple(lrf::cmd::CONTINUOUS)).await {
+                    defmt::warn!("Rangefinder: TX error {:?}", e);
+                }
+                last_request = Some(Instant::now());
+                request_now = false;
             }
-            last_request = Some(Instant::now());
-            request_now = false;
         }
 
         match with_timeout(
@@ -1358,27 +1397,76 @@ async fn rangefinder_task(
                 let t = Instant::now();
                 bytes_since = bytes_since.saturating_add(n as u32);
                 for &byte in &buf[..n] {
+                    // ---- Range module link ----
+                    if let Some(msg) = decoder.push(byte) {
+                        if peer != RangePeer::Module {
+                            defmt::info!("Rangefinder: range module detected on UART7 (link v{=u8})", link::VERSION);
+                            peer = RangePeer::Module;
+                        } else if last_module_msg.is_some_and(|l| t - l >= Duration::from_millis(lrf::SILENCE_MS)) {
+                            defmt::info!("Rangefinder: range module frames resumed");
+                        }
+                        last_module_msg = Some(t);
+                        match msg {
+                            Message::Range(m) => queue_range(
+                                RangeSample {
+                                    source: m.source,
+                                    reading: RangeReading::Valid { range_m: m.range_m, sigma_m: m.sigma_m },
+                                    t_rx: t,
+                                    age_ms: Some(m.age_ms),
+                                    seq: m.seq,
+                                },
+                                &mut drops,
+                            ),
+                            Message::Status(s) => {
+                                for src in [RangeSource::Ptgc12x, RangeSource::TfminiPlus] {
+                                    let (old, new) = (module_health.get(src), s.get(src));
+                                    if old != new {
+                                        match new {
+                                            SensorHealth::Silent => defmt::warn!(
+                                                "Rangefinder module: {} silent (was {})",
+                                                src,
+                                                old
+                                            ),
+                                            _ => defmt::info!("Rangefinder module: {} {} (was {})", src, new, old),
+                                        }
+                                    }
+                                }
+                                module_health = s;
+                            }
+                        }
+                        bytes_since = 0;
+                        uart_errs_since = 0;
+                        continue;
+                    }
+
+                    // ---- Direct PTGC-12X ----
                     let Some(f) = parser.push(byte) else { continue };
+                    if peer == RangePeer::Unknown {
+                        peer = RangePeer::DirectPtgc;
+                    }
                     if let Some(reading) = lrf::reading(&f) {
-                        RANGE_DATA.signal(RangeSample {
-                            source: RangeSource::Ptgc12x,
-                            reading,
-                            t_rx: t,
-                            age_ms: None, // not reported by the module
-                            seq,
-                        });
+                        queue_range(
+                            RangeSample {
+                                source: RangeSource::Ptgc12x,
+                                reading,
+                                t_rx: t,
+                                age_ms: None, // not reported by the sensor
+                                seq,
+                            },
+                            &mut drops,
+                        );
                         seq = seq.wrapping_add(1);
                     }
                     if let Some(ev) = mon.on_frame(t.as_millis(), &f) {
                         match ev {
                             LinkEvent::FirstContact { valid: true } => {
                                 defmt::info!(
-                                    "Rangefinder: detected on UART7, range valid ({} m)",
+                                    "Rangefinder: PTGC-12X detected on UART7, range valid ({} m)",
                                     f32::from(f.payload_u16()) * 0.1
                                 )
                             }
                             LinkEvent::FirstContact { valid: false } => defmt::info!(
-                                "Rangefinder: detected on UART7, no range available (STA={=u8})",
+                                "Rangefinder: PTGC-12X detected on UART7, no range available (STA={=u8})",
                                 f.sta()
                             ),
                             LinkEvent::TargetAcquired { range_dm } => defmt::info!(
@@ -1425,11 +1513,31 @@ async fn rangefinder_task(
             Err(_) => {} // read window elapsed with nothing received
         }
 
-        if let Some(ev) = mon.on_tick(Instant::now().as_millis()) {
+        let now = Instant::now();
+        if peer == RangePeer::Module {
+            // Module silence: report once, forget its health, and go back
+            // to probing for either peer.
+            if last_module_msg.is_some_and(|l| now - l >= Duration::from_millis(lrf::SILENCE_MS)) {
+                defmt::warn!(
+                    "Rangefinder: range module silent for {} ms ({} bytes, {} UART errors, {} link CRC errors, {} samples dropped); probing again",
+                    lrf::SILENCE_MS,
+                    bytes_since,
+                    uart_errs_since,
+                    decoder.crc_errors,
+                    drops
+                );
+                peer = RangePeer::Unknown;
+                module_health = link::Status::default();
+                mon = LinkMonitor::new(now.as_millis());
+            }
+            continue;
+        }
+
+        if let Some(ev) = mon.on_tick(now.as_millis()) {
             let ck = parser.checksum_errors.wrapping_sub(ck_errs_at_last_frame);
             match ev {
                 LinkEvent::NotDetected => defmt::info!(
-                    "Rangefinder: not detected on UART7 ({} bytes, {} UART errors, {} bad checksums in {} ms); retrying every {} ms",
+                    "Rangefinder: nothing detected on UART7 ({} bytes, {} UART errors, {} bad checksums in {} ms); retrying every {} ms",
                     bytes_since,
                     uart_errs_since,
                     ck,
@@ -2169,14 +2277,23 @@ async fn pos_kf_task() {
     let mut kf = PosKf::with_params([0.0, 0.0, 0.0], &PosKfParams::FIRMWARE);
     kf.set_range_live_s(RangeFusionParams::FIRMWARE.live_s);
 
-    // Rangefinder geometry. Boresight in the FRD body frame: straight down
-    // for a downward mount. RANGE_GROUND_READING_M is the vertical range
-    // the sensor reports with the vehicle resting on flat ground; it is
-    // subtracted so height above ground is 0 at touchdown, matching the
-    // ground state, which is zeroed at arm with the vehicle on the ground.
-    // 0 until a mount exists (the PTGC-12X cannot measure below 5 m).
+    // Rangefinder geometry: mounting configuration, the only per-sensor
+    // knowledge the FC holds. Boresight in the FRD body frame: straight
+    // down for a downward mount (the module's sensors share one rigid
+    // mount). `range_ground_reading_m` is the vertical range each sensor
+    // reports with the vehicle resting on flat ground; it is subtracted so
+    // height above ground is 0 at touchdown, matching the ground state,
+    // which is zeroed at arm with the vehicle on the ground. All 0 until a
+    // mount exists. The match is exhaustive so a new source must be given
+    // a value.
     const RANGE_BORESIGHT_BODY: [f32; 3] = [0.0, 0.0, 1.0];
-    const RANGE_GROUND_READING_M: f32 = 0.0;
+    fn range_ground_reading_m(source: drivers::range::RangeSource) -> f32 {
+        use drivers::range::RangeSource;
+        match source {
+            RangeSource::Ptgc12x => 0.0,
+            RangeSource::TfminiPlus => 0.0,
+        }
+    }
     // Height above ground is published as fresh while a range was fused
     // within this time. Precision is not judged here: each consumer gates
     // on `hagl_sigma_m` (control/modes.rs, `PosEstimate::hagl_within`).
@@ -2448,11 +2565,13 @@ async fn pos_kf_task() {
             baro_updates_sec = baro_updates_sec.wrapping_add(1);
         }
 
-        // ---- Rangefinder update (sensor-driven, ~3 Hz) ----
-        // Slant range -> vertical with the MEKF attitude; R inflated by
-        // (vz * latency)^2, using the sender's reported age when there is
-        // one. Gating and terrain-step handling are in PosKf::update_range.
-        if let Some(r) = RANGE_DATA.try_take() {
+        // ---- Rangefinder update (sensor-driven, up to ~103 Hz) ----
+        // Every queued sample is fused once, in arrival order, whatever its
+        // source. Slant range -> vertical with the MEKF attitude; R
+        // inflated by (vz * latency)^2, using the sender's reported age
+        // when there is one. Gating and terrain-step handling are in
+        // PosKf::update_range.
+        while let Ok(r) = RANGE_DATA.try_receive() {
             if let (drivers::range::RangeReading::Valid { range_m, sigma_m }, Some(imu)) =
                 (r.reading, last_imu)
             {
@@ -2467,7 +2586,7 @@ async fn pos_kf_task() {
                     let s_v = sigma_m * cos_tilt;
                     let lag = kf.vz_up() * latency_s;
                     let sigma = libm::sqrtf(s_v * s_v + lag * lag);
-                    match kf.update_range(vertical - RANGE_GROUND_READING_M, sigma, rf) {
+                    match kf.update_range(vertical - range_ground_reading_m(r.source), sigma, rf) {
                         RangeFuse::Fused => range_fused_sec = range_fused_sec.wrapping_add(1),
                         RangeFuse::Rejected => range_rejected_sec = range_rejected_sec.wrapping_add(1),
                         RangeFuse::Reseeded => defmt::info!(

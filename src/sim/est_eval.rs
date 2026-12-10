@@ -290,6 +290,13 @@ pub struct EstRun {
     pub hagl_sq: f64,
     pub hagl_samples: u64,
     pub hagl_err_max_m: f32,
+    /// Samples where height above ground is fresh (a range fused within
+    /// 1 s, as `hagl_fresh` in main.rs), how many of those meet the
+    /// touchdown gate (1-sigma <= `LAND_TOUCHDOWN_MAX_SIGMA_M`), and the
+    /// largest 1-sigma among them.
+    pub hagl_fresh_samples: u64,
+    pub hagl_touchdown_ok_samples: u64,
+    pub hagl_sigma_max_fresh_m: f32,
     pub thrust_aid_updates: u64,
     pub accel_updates_rejected: u64,
     pub rail_steps: u64,
@@ -452,7 +459,11 @@ pub fn run_traced(
         seed ^ 0xBA50_0000,
     );
     let mut range = RangeSim::new(sc.range, seed ^ 0x5A4E_0000);
-    let mut pending_range: Option<Option<f32>> = None;
+    // Range samples delivered since the last estimator tick, oldest first.
+    // A queue, as RANGE_DATA in main.rs: a 100 Hz sensor can deliver twice
+    // within one 100 Hz estimator tick, and a single slot would drop one.
+    let mut pending_ranges: [Option<f32>; 8] = [None; 8];
+    let mut n_pending_ranges: usize = 0;
 
     // Front-end filters, as ImuFilter in the IMU read task.
     let fs = 1.0 / dt;
@@ -541,7 +552,10 @@ pub fn run_traced(
             let bd = quat_rotate(sim.state.q, [0.0, 0.0, 1.0])[2];
             let ground = sc.terrain.height_up(sim.state.x, sim.state.y);
             if let Some(r) = range.tick(dt, -sim.state.z, ground, bd) {
-                pending_range = Some(r);
+                if n_pending_ranges < pending_ranges.len() {
+                    pending_ranges[n_pending_ranges] = r;
+                    n_pending_ranges += 1;
+                }
             }
         }
 
@@ -701,19 +715,23 @@ pub fn run_traced(
             if let Some(b) = pending_baro.take() {
                 kf.update_baro(b);
             }
-            if let Some(r) = pending_range.take() {
+            for &r in &pending_ranges[..n_pending_ranges] {
                 match r {
                     Some(_) => out.range_valid += 1,
                     None => out.range_noreturn += 1,
                 }
                 if let (Some(slant), true) = (r, p.range_fusion) {
                     // As pos_kf_task: downward boresight, MEKF attitude,
-                    // the driver's sigma, R inflated for latency.
+                    // the sigma the sender reports (here the sensor
+                    // model's own), R inflated for latency: the reported
+                    // age when the sender has one, else the fixed
+                    // assumption.
                     if let Some((v, c)) =
                         range_to_vertical(slant, mekf.quaternion(), [0.0, 0.0, 1.0], p.range.max_tilt_deg)
                     {
-                        let s_v = crate::drivers::ptgc12x::sigma_m(slant) * c;
-                        let lag = kf.vz_up() * p.range.latency_s;
+                        let s_v = (sc.range.sigma_abs + sc.range.sigma_prop * slant) * c;
+                        let latency = if sc.range.reports_age { sc.range.latency_s } else { p.range.latency_s };
+                        let lag = kf.vz_up() * latency;
                         let sigma = libm::sqrtf(s_v * s_v + lag * lag);
                         match kf.update_range(v, sigma, &p.range) {
                             RangeFuse::Fused => out.range_fused += 1,
@@ -723,6 +741,7 @@ pub fn run_traced(
                     }
                 }
             }
+            n_pending_ranges = 0;
             if p.lost_zero_vel_sigma > 0.0
                 && gps_was_fresh
                 && !gps_accel.is_fresh()
@@ -912,6 +931,13 @@ pub fn run_traced(
                 out.hagl_sq += (hge * hge) as f64;
                 out.hagl_samples += 1;
                 out.hagl_err_max_m = out.hagl_err_max_m.max(hge.abs());
+                if kf.range_age_s() <= 1.0 {
+                    let s = kf.height_above_ground().1;
+                    out.hagl_fresh_samples += 1;
+                    out.hagl_touchdown_ok_samples +=
+                        (s <= crate::control::modes::LAND_TOUCHDOWN_MAX_SIGMA_M) as u64;
+                    out.hagl_sigma_max_fresh_m = out.hagl_sigma_max_fresh_m.max(s);
+                }
             }
             out.tilt_err_max_deg = out.tilt_err_max_deg.max(tilt);
             out.alt_err_max_m = out.alt_err_max_m.max(ae.abs());

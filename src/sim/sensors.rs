@@ -296,6 +296,10 @@ pub struct RangeSimParams {
     /// Boresight angle from vertical beyond which there is no usable
     /// return, deg.
     pub max_tilt_deg: f32,
+    /// The sender reports each sample's age (the range module does; a
+    /// directly wired PTGC-12X does not). The estimator then inflates R
+    /// with the true `latency_s` instead of its fixed assumption.
+    pub reports_age: bool,
 }
 
 impl RangeSimParams {
@@ -309,6 +313,7 @@ impl RangeSimParams {
         dropout: 0.0,
         latency_s: 0.0,
         max_tilt_deg: 60.0,
+        reports_age: false,
     };
 
     pub fn enabled(&self) -> bool {
@@ -351,6 +356,9 @@ impl RangeSim {
         }
         self.now += dt;
         self.time_accum += dt;
+        // At most one sample is generated and one delivered per call: dt
+        // must be shorter than the sample period (at the 8 kHz sim step a
+        // 100 Hz sensor is far inside that).
         if self.time_accum >= self.period {
             self.time_accum -= self.period;
             let s = self.measure(alt_up - ground_up, boresight_down);

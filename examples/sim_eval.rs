@@ -313,6 +313,7 @@ fn load_scenario(path: &str, overrides: &BTreeMap<String, Val>) -> Scenario {
             "range.dropout" => sc.range.dropout = v.num(k),
             "range.latency_s" => sc.range.latency_s = v.num(k),
             "range.max_tilt_deg" => sc.range.max_tilt_deg = v.num(k),
+            "range.reports_age" => sc.range.reports_age = v.boolean(k),
             "track_vel_ne" => {
                 let x = v.nums(k);
                 sc.track_vel_ne = [x[0], x[1]];
@@ -418,9 +419,11 @@ fn run_scenario(s: &Scenario, detail: bool) -> Score {
             if s.sc.range.enabled() {
                 let hagl_rms = (r.hagl_sq / r.hagl_samples.max(1) as f64).sqrt();
                 eprintln!(
-                    "{:<22} seed {seed}: range valid/noreturn={}/{} fused/rejected/reseeded={}/{}/{} hagl_rms={:.3}m hagl_max={:.2}m",
+                    "{:<22} seed {seed}: range valid/noreturn={}/{} fused/rejected/reseeded={}/{}/{} hagl_rms={:.3}m hagl_max={:.2}m fresh={}/{} touchdown_gate_ok={}/{} sigma_max_fresh={:.3}m",
                     s.name, r.range_valid, r.range_noreturn, r.range_fused, r.range_rejected,
                     r.range_reseeded, hagl_rms, r.hagl_err_max_m,
+                    r.hagl_fresh_samples, r.hagl_samples, r.hagl_touchdown_ok_samples,
+                    r.hagl_fresh_samples, r.hagl_sigma_max_fresh_m,
                 );
             }
         }
