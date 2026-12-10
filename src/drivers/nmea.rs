@@ -139,6 +139,11 @@ pub struct GpsData {
     /// receiver sent no time.
     pub epoch_ms: Option<u32>,
     pub epoch_wrap_ms: u32,
+    /// Measurement epoch of `altitude_m`, same clock as `epoch_ms`. NMEA
+    /// reports altitude in GGA and velocity in RMC, separate sentences of
+    /// the same epoch that arrive at different times, so each carries its
+    /// own. None until an altitude with a time has been parsed.
+    pub alt_epoch_ms: Option<u32>,
 
     /// RMC fix valid flag ('A' = active/valid, 'V' = void)
     pub rmc_valid: bool,
@@ -193,6 +198,7 @@ impl GpsData {
             second: 0,
             epoch_ms: None,
             epoch_wrap_ms: NMEA_EPOCH_WRAP_MS,
+            alt_epoch_ms: None,
             rmc_valid: false,
             updated: 0,
         }
@@ -419,8 +425,9 @@ impl NmeaParser {
     fn parse_gga(&mut self, end: usize) {
         let mut fields = FieldIter::new(&self.buf[7..end]); // skip "$GPGGA,"
 
-        // Field 1: time (hhmmss.ss) — parsed in RMC instead
-        fields.next();
+        // Field 1: time (hhmmss.ss). The clock fields are set from RMC;
+        // here only the epoch, which tags the altitude.
+        let gga_epoch = fields.next().and_then(epoch_of);
 
         // Field 2,3: latitude, N/S
         let lat_raw = fields.next();
@@ -453,6 +460,7 @@ impl NmeaParser {
         if let Some(alt_field) = fields.next() {
             if let Some(v) = parse_f32(alt_field) {
                 self.data.altitude_m = v;
+                self.data.alt_epoch_ms = gga_epoch;
             }
         }
 
@@ -663,6 +671,26 @@ fn parse_nmea_coord(field: &[u8]) -> Option<f64> {
     Some(degrees + minutes / 60.0)
 }
 
+/// Milliseconds since midnight from a "hhmmss.sss" field.
+fn epoch_of(field: &[u8]) -> Option<u32> {
+    if field.len() < 6 || !field[..6].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut frac_ms: u32 = 0;
+    if field.len() > 7 && field[6] == b'.' {
+        let mut scale = 100;
+        for &b in field[7..].iter().take(3) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            frac_ms += (b - b'0') as u32 * scale;
+            scale /= 10;
+        }
+    }
+    let s = (parse_u8(&field[0..2]) as u32 * 60 + parse_u8(&field[2..4]) as u32) * 60 + parse_u8(&field[4..6]) as u32;
+    Some(s * 1000 + frac_ms)
+}
+
 /// Parse UTC time from "hhmmss.ss" field.
 /// The fraction (up to milliseconds) sets `epoch_ms`: at 10 Hz every fix
 /// in a second shares the whole-second fields.
@@ -671,19 +699,7 @@ fn parse_time(field: &[u8], data: &mut GpsData) {
         data.hour = parse_u8(&field[0..2]);
         data.minute = parse_u8(&field[2..4]);
         data.second = parse_u8(&field[4..6]);
-        let mut frac_ms: u32 = 0;
-        if field.len() > 7 && field[6] == b'.' {
-            let mut scale = 100;
-            for &b in field[7..].iter().take(3) {
-                if !b.is_ascii_digit() {
-                    break;
-                }
-                frac_ms += (b - b'0') as u32 * scale;
-                scale /= 10;
-            }
-        }
-        let s = (data.hour as u32 * 60 + data.minute as u32) * 60 + data.second as u32;
-        data.epoch_ms = Some(s * 1000 + frac_ms);
+        data.epoch_ms = epoch_of(field);
         data.epoch_wrap_ms = NMEA_EPOCH_WRAP_MS;
     } else {
         data.epoch_ms = None;
@@ -783,6 +799,9 @@ mod tests {
         assert_eq!(parser.data.satellites, 8);
         assert!((parser.data.hdop - 0.9).abs() < 0.01);
         assert!((parser.data.altitude_m - 545.4).abs() < 0.1);
+        // The altitude carries GGA's own epoch; RMC's clock is untouched.
+        assert_eq!(parser.data.alt_epoch_ms, Some((12 * 3600 + 35 * 60 + 19) * 1000));
+        assert_eq!(parser.data.epoch_ms, None);
 
         // Latitude: 48°07.038' = 48 + 7.038/60 = 48.1173°
         assert!((parser.data.latitude - 48.1173).abs() < 0.001);

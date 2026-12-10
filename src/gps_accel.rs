@@ -86,6 +86,74 @@ pub fn compensate_specific_force_g(
     [accel_g[0] - ab.x / g, accel_g[1] - ab.y / g, accel_g[2] - ab.z / g]
 }
 
+/// Update windows held by `DelayedCompensation` (10 ms each: 1.28 s).
+pub const COMP_HISTORY: usize = 128;
+
+/// Fixed part of the compensation delay, update windows (10 ms each): the
+/// lag of the GPS acceleration's own estimate (GpsAccelEstimator, tau
+/// 0.35 s, plus half a fix interval of differencing). The GPS transport
+/// latency is added to it. Sim-eval (sim/ITERATIONS.md, iteration 26):
+/// tilt RMSE airmode 1.63 -> 0.91 deg, gps_dropout_10s 2.46 -> 1.32,
+/// nominal_hover 0.58 -> 0.52; accel_sign_x/y +2-3 % and held-out
+/// gyro_sign_z divergences 6 -> 8 of 8, accepted as an exception by the
+/// user (a delayed correction fights a wrong-signed sensor).
+pub const COMP_D0_WINDOWS: usize = 20;
+
+/// Delay-matched GPS compensation. The GPS acceleration describes the
+/// aircraft some delay D ago (its estimate's lag plus the receiver's
+/// latency), so it is subtracted from the specific force measured D
+/// windows ago, at the attitude of that time, and the result is rotated
+/// into the current body frame through the estimated relative rotation:
+/// v_now = R(q_now)^T R(q_then) v_then. With D = 0 this is
+/// `compensate_specific_force_g` on the current sample.
+#[derive(Debug, Clone, Copy)]
+pub struct DelayedCompensation {
+    /// (specific force g, euler rad, quaternion body->nav) per window,
+    /// newest at `head - 1`.
+    hist: [([f32; 3], [f32; 3], [f32; 4]); COMP_HISTORY],
+    head: usize,
+    len: usize,
+}
+
+impl DelayedCompensation {
+    pub const fn new() -> Self {
+        Self { hist: [([0.0; 3], [0.0; 3], [1.0, 0.0, 0.0, 0.0]); COMP_HISTORY], head: 0, len: 0 }
+    }
+
+    /// Record this window and return its compensated specific force, g.
+    /// `delay_windows` is clamped to the history held (the oldest window
+    /// stands in during the first 1.28 s, and for a longer delay).
+    pub fn compensate(
+        &mut self,
+        accel_g: [f32; 3],
+        accel_ned: [f32; 2],
+        euler_rad: [f32; 3],
+        q_now: [f32; 4],
+        delay_windows: usize,
+    ) -> [f32; 3] {
+        self.hist[self.head] = (accel_g, euler_rad, q_now);
+        self.head = (self.head + 1) % COMP_HISTORY;
+        self.len = (self.len + 1).min(COMP_HISTORY);
+        let d = delay_windows.min(self.len - 1);
+        if d == 0 {
+            return compensate_specific_force_g(accel_g, accel_ned, euler_rad);
+        }
+        let (a, e, q) = self.hist[(self.head + 2 * COMP_HISTORY - 1 - d) % COMP_HISTORY];
+        let c = compensate_specific_force_g(a, accel_ned, e);
+        let uq = |q: [f32; 4]| {
+            nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(q[0], q[1], q[2], q[3]))
+        };
+        let v = uq(q_now).inverse() * (uq(q) * nalgebra::Vector3::new(c[0], c[1], c[2]));
+        [v.x, v.y, v.z]
+    }
+}
+
+impl Default for DelayedCompensation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Horizontal acceleration estimated by differentiating GPS velocity.
 #[derive(Debug, Clone, Copy)]
 pub struct GpsAccelEstimator {
@@ -158,6 +226,29 @@ impl Default for GpsAccelEstimator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_compensation_uses_the_window_d_ago_in_the_current_frame() {
+        let mut dc = DelayedCompensation::new();
+        let s = core::f32::consts::FRAC_1_SQRT_2;
+        // Level, then yawed 90 deg (body x now points east).
+        let q0 = [1.0, 0.0, 0.0, 0.0];
+        let q90 = [s, 0.0, 0.0, s];
+        for _ in 0..5 {
+            dc.compensate([0.1, 0.0, -1.0], [0.0; 2], [0.0; 3], q0, 0);
+        }
+        // D = 0: the current sample, as compensate_specific_force_g.
+        let now = dc.compensate([0.0, 0.0, -1.0], [0.0; 2], [0.0, 0.0, 1.5708], q90, 0);
+        assert_eq!(now, [0.0, 0.0, -1.0]);
+        // D = 1: the level window's body-x 0.1 g (north) reads as body -y now.
+        let mut dc2 = DelayedCompensation::new();
+        dc2.compensate([0.1, 0.0, -1.0], [0.0; 2], [0.0; 3], q0, 0);
+        let v = dc2.compensate([0.0, 0.0, -1.0], [0.0; 2], [0.0, 0.0, 1.5708], q90, 1);
+        assert!((v[0]).abs() < 1e-5 && (v[1] + 0.1).abs() < 1e-5 && (v[2] + 1.0).abs() < 1e-5, "{v:?}");
+        // A delay longer than the history held uses the oldest window.
+        let w = dc2.compensate([0.0, 0.0, -1.0], [0.0; 2], [0.0, 0.0, 1.5708], q90, 99);
+        assert!((w[1] + 0.1).abs() < 1e-5, "{w:?}");
+    }
 
     const DT: f32 = 0.1; // 10 Hz fixes
 

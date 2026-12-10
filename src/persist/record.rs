@@ -16,10 +16,15 @@ fn crc32(data: &[u8]) -> u32 {
 
 /// Identifies a valid record. ASCII "FCR1".
 pub const MAGIC: u32 = 0x4643_5231;
-/// Payload schema version. Bump when `Config` grows.
-pub const VERSION: u16 = 1;
-/// Serialised payload length: 3*f32 + f32 + bool = 17 bytes.
-pub const PAYLOAD_LEN: usize = 17;
+/// Payload schema version. Bump when `Config` grows; `decode` still
+/// accepts every earlier version, so an upgrade keeps the calibration.
+pub const VERSION: u16 = 2;
+/// Serialised payload length: 3*f32 + f32 + bool + u16 = 19 bytes.
+pub const PAYLOAD_LEN: usize = 19;
+/// Version 1: the same layout without the GPS latency (17 bytes).
+const PAYLOAD_LEN_V1: usize = 17;
+/// Stored GPS latency meaning "none learned".
+const LATENCY_NONE: u16 = 0xFFFF;
 /// Whole record, padded to the H7 32-byte flash word.
 pub const RECORD_LEN: usize = 32;
 
@@ -33,6 +38,9 @@ pub struct Config {
     pub declination_rad: f32,
     /// True once a real calibration has been written (vs. defaults).
     pub mag_calibrated: bool,
+    /// GPS measurement-to-use latency of the velocity path, ms, as last
+    /// learned in flight (gps_latency::LatencyTracker). None = not learned.
+    pub gps_latency_ms: Option<u16>,
 }
 
 impl Default for Config {
@@ -41,14 +49,16 @@ impl Default for Config {
             mag_hard_iron_ut: [0.0; 3],
             declination_rad: 0.0,
             mag_calibrated: false,
+            gps_latency_ms: None,
         }
     }
 }
 
 /// Serialise + CRC into a flash-word-aligned record.
 ///
-/// Layout: magic[0..4] | version[4..6] | len[6..8] | payload[8..25] |
-/// zero-pad[25..28] | crc32[28..32]. CRC covers bytes [0..28].
+/// Layout: magic[0..4] | version[4..6] | len[6..8] | payload[8..27] |
+/// zero-pad[27..28] | crc32[28..32]. CRC covers bytes [0..28]. Version 1
+/// ends the payload at 25 and zero-pads [25..28].
 pub fn encode(cfg: &Config) -> [u8; RECORD_LEN] {
     let mut b = [0u8; RECORD_LEN];
     b[0..4].copy_from_slice(&MAGIC.to_le_bytes());
@@ -59,7 +69,8 @@ pub fn encode(cfg: &Config) -> [u8; RECORD_LEN] {
     b[16..20].copy_from_slice(&cfg.mag_hard_iron_ut[2].to_le_bytes());
     b[20..24].copy_from_slice(&cfg.declination_rad.to_le_bytes());
     b[24] = cfg.mag_calibrated as u8;
-    // [25..28] stay zero (deterministic padding, covered by the CRC).
+    b[25..27].copy_from_slice(&cfg.gps_latency_ms.unwrap_or(LATENCY_NONE).min(LATENCY_NONE).to_le_bytes());
+    // [27..28] stays zero (deterministic padding, covered by the CRC).
     let crc = crc32(&b[0..28]);
     b[28..32].copy_from_slice(&crc.to_le_bytes());
     b
@@ -75,11 +86,11 @@ pub fn decode(bytes: &[u8]) -> Option<Config> {
     if u32::from_le_bytes(b[0..4].try_into().ok()?) != MAGIC {
         return None;
     }
-    if u16::from_le_bytes(b[4..6].try_into().ok()?) != VERSION {
-        return None;
-    }
-    if u16::from_le_bytes(b[6..8].try_into().ok()?) as usize != PAYLOAD_LEN {
-        return None;
+    let version = u16::from_le_bytes(b[4..6].try_into().ok()?);
+    let len = u16::from_le_bytes(b[6..8].try_into().ok()?) as usize;
+    match (version, len) {
+        (1, PAYLOAD_LEN_V1) | (VERSION, PAYLOAD_LEN) => {}
+        _ => return None,
     }
     let crc = u32::from_le_bytes(b[28..32].try_into().ok()?);
     if crc != crc32(&b[0..28]) {
@@ -93,6 +104,11 @@ pub fn decode(bytes: &[u8]) -> Option<Config> {
         ],
         declination_rad: f32::from_le_bytes(b[20..24].try_into().ok()?),
         mag_calibrated: b[24] != 0,
+        gps_latency_ms: if version >= 2 {
+            Some(u16::from_le_bytes(b[25..27].try_into().ok()?)).filter(|&v| v != LATENCY_NONE)
+        } else {
+            None
+        },
     })
 }
 
@@ -125,9 +141,32 @@ mod tests {
             mag_hard_iron_ut: [12.5, -3.25, 40.0],
             declination_rad: 0.0052,
             mag_calibrated: true,
+            gps_latency_ms: Some(183),
         };
         let bytes = encode(&c);
         assert_eq!(decode(&bytes), Some(c));
+        let none = Config { gps_latency_ms: None, ..c };
+        assert_eq!(decode(&encode(&none)), Some(none));
+    }
+
+    /// A version-1 record (written before the GPS latency field) still
+    /// loads, with its calibration and no latency.
+    #[test]
+    fn decode_accepts_a_version_1_record() {
+        let mut b = [0u8; RECORD_LEN];
+        b[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        b[4..6].copy_from_slice(&1u16.to_le_bytes());
+        b[6..8].copy_from_slice(&(PAYLOAD_LEN_V1 as u16).to_le_bytes());
+        b[8..12].copy_from_slice(&12.5f32.to_le_bytes());
+        b[20..24].copy_from_slice(&0.25f32.to_le_bytes());
+        b[24] = 1;
+        let crc = crc32(&b[0..28]);
+        b[28..32].copy_from_slice(&crc.to_le_bytes());
+        let c = decode(&b).expect("v1 decodes");
+        assert!(c.mag_calibrated);
+        assert_eq!(c.mag_hard_iron_ut[0], 12.5);
+        assert_eq!(c.declination_rad, 0.25);
+        assert_eq!(c.gps_latency_ms, None);
     }
 
     #[test]

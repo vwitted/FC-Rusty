@@ -105,6 +105,7 @@ pub fn ubx_to_nmea(u: &ubx::GpsData) -> nmea::GpsData {
     g.second = u.second;
     // iTOW, not the UTC fields: it carries the epoch to the millisecond.
     g.epoch_ms = Some(u.itow_ms);
+    g.alt_epoch_ms = Some(u.itow_ms);
     g.epoch_wrap_ms = UBX_ITOW_WRAP_MS;
 
     // Claim every sentence: one NAV-PVT carries what GGA, RMC, VTG and
@@ -177,6 +178,7 @@ mod tests {
         u.itow_ms = 345_600_100;
         let g = ubx_to_nmea(&u);
         assert_eq!(g.epoch_ms, Some(345_600_100));
+        assert_eq!(g.alt_epoch_ms, Some(345_600_100));
         assert_eq!(g.epoch_wrap_ms, UBX_ITOW_WRAP_MS);
     }
 

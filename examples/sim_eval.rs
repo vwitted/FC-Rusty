@@ -206,6 +206,7 @@ fn apply_param(p: &mut EstParams, k: &str, v: &Val) -> bool {
         "est.latency_gyro_pull_tau_s" => p.latency_gyro_pull_tau_s = x(),
         "est.latency_alt_baseline_s" => p.latency_alt_baseline_s = x(),
         "est.comp_delay_d0_windows" => p.comp_delay_d0_windows = x() as u32,
+        "est.latency_prior_s" => p.latency_prior_s = x(),
         "est.comp_delay_source" => {
             p.comp_delay_source = match x() as u32 {
                 0 => est_eval::DelaySource::None,
@@ -468,6 +469,10 @@ fn run_scenario(s: &Scenario, detail: bool) -> Score {
             eprintln!(
                 "{:<22} seed {seed}: gps_latency raw={:?} confident_t={:?} at_confident={:.3}s",
                 s.name, r.latency_raw, r.latency_confident_t, r.latency_at_confident_s,
+            );
+            eprintln!(
+                "{:<22} seed {seed}: latency_tracker learned_t={:?} in_use={:.3}s",
+                s.name, r.tracker_learned_t, r.tracker_latency_s,
             );
             if s.sc.range.enabled() {
                 let hagl_rms = (r.hagl_sq / r.hagl_samples.max(1) as f64).sqrt();

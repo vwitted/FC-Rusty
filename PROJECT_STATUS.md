@@ -190,6 +190,18 @@ d`).
    Not run on hardware or in Renode. Sim now also models turbulence and
    gusts and GPS latency (scenarios `gusts`, `gps_latency`); 0.2 s of
    uncompensated GPS latency roughly doubles tilt RMS.
+   Delay-matched GPS compensation (2026-12-10, iteration 27): the GPS
+   acceleration is subtracted from the specific force measured one delay
+   earlier (gps_accel::DelayedCompensation), the delay being 0.2 s for
+   its own estimate's lag plus the receiver latency, which
+   gps_latency::LatencyTracker learns in flight from raw body-z specific
+   force against the GGA/NAV-PVT altitude (needs climbs and descents,
+   ~12 s), adds the measured GGA-to-RMC arrival offset, and stores in the
+   config record (v2) on disarm for the next flight. Sim: tilt RMS
+   airmode 1.63 -> 0.91 deg, gps_dropout 2.46 -> 1.32, gps_latency
+   1.13 -> 0.83 (0.65 with a stored latency). Accepted by the user
+   against the acceptance rule: accel_sign_x/y +2.5 %, held-out
+   gyro_sign_z divergences 6 -> 8 of 8. Not run on hardware.
 
 5. **Interrupt-executor split (2026-11-18). Compiled; not bench-tested.**
    The IMU read, `mekf_task` and `control_loop` run on an

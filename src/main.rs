@@ -98,6 +98,7 @@ mod accel_mirror;
 mod attitude_mekf;
 mod estimation;
 mod gps_accel;
+mod gps_latency;
 mod imu_filter;
 mod logger;
 mod rc_task;
@@ -356,6 +357,16 @@ static KF_ACCEL_CLIPPED: core::sync::atomic::AtomicBool =
 /// heading, and accel_mirror (which needs a known heading) does not run.
 static HEADING_ANCHORED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// GPS velocity-path latency in use for the delay-matched compensation,
+/// ms: pos_kf_task (gps_latency::LatencyTracker) -> mekf_task.
+static GPS_COMP_LATENCY_MS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+/// Latency stored in flash at boot, ms; u32::MAX = none: main -> pos_kf_task.
+static STORED_GPS_LATENCY_MS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(u32::MAX);
+/// A newly learned latency to persist (disarmed), ms: pos_kf_task ->
+/// persist task.
+static LATENCY_SAVE: Signal<CriticalSectionRawMutex, u16> = Signal::new();
 /// Flight samples awaiting a flash write: control loop → persist task.
 ///
 /// A bounded channel, and the control loop uses `try_send` so a slow or
@@ -544,6 +555,14 @@ async fn main(spawner: Spawner) {
         config.mag_hard_iron_ut[1],
         config.mag_hard_iron_ut[2],
     );
+    match config.gps_latency_ms {
+        Some(ms) => defmt::info!("persist: stored GPS latency {=u16} ms", ms),
+        None => defmt::info!("persist: no stored GPS latency"),
+    }
+    STORED_GPS_LATENCY_MS.store(
+        config.gps_latency_ms.map_or(u32::MAX, u32::from),
+        core::sync::atomic::Ordering::Relaxed,
+    );
     // ---- Blackbox dump ----
     // Before anything else is spawned. The dump writes tens of thousands
     // of lines, far faster than 115200 baud drains them, so the logger's
@@ -603,6 +622,7 @@ async fn main(spawner: Spawner) {
                 mag_hard_iron_ut: [1.0, 2.0, 3.0],
                 declination_rad: 0.1234,
                 mag_calibrated: true,
+                gps_latency_ms: config.gps_latency_ms,
             };
             match persist::flash::write(&mut cfg_flash, &marker) {
                 Ok(()) => defmt::info!("persist-selftest: marker written OK"),
@@ -614,7 +634,7 @@ async fn main(spawner: Spawner) {
     // Hand the boot calibration to the MEKF and the flash handle to the
     // persist task (which writes future cals while disarmed).
     STORED_CAL.signal(config);
-    spawner.spawn(persist_task(cfg_flash)).unwrap();
+    spawner.spawn(persist_task(cfg_flash, config)).unwrap();
 
     // ---- Status LED Heartbeat ----
     // DAKEFPVH743 has LED0 on PD10 (active low). We spawn a quick blink
@@ -1104,13 +1124,31 @@ impl Compass {
     }
 }
 
-// Owns the flash handle; writes a completed magnetometer calibration to
-// the persist store. Triggered only by cal completion, which is
-// disarmed-only — so the multi-second sector erase happens on the ground.
+// Owns the flash handle and the stored record. Writes it when a
+// magnetometer calibration completes or a GPS latency is learned; both
+// are signalled only while disarmed, so the multi-second sector erase
+// happens on the ground. Each request changes only its own fields: the
+// record holds both, and a write is the whole record.
 #[embassy_executor::task]
 async fn persist_task(
     mut flash: embassy_stm32::flash::Flash<'static, embassy_stm32::flash::Blocking>,
+    mut stored: persist::record::Config,
 ) {
+    fn save(
+        flash: &mut embassy_stm32::flash::Flash<'static, embassy_stm32::flash::Blocking>,
+        cfg: &persist::record::Config,
+        what: &str,
+    ) {
+        match persist::flash::write(flash, cfg) {
+            Ok(()) => defmt::info!("persist: {=str} SAVED to flash", what),
+            Err(e) => defmt::error!("persist: {=str} save failed {:?}", what, e),
+        }
+    }
+    fn merge_cal(stored: &mut persist::record::Config, cal: persist::record::Config) {
+        stored.mag_hard_iron_ut = cal.mag_hard_iron_ut;
+        stored.declination_rad = cal.declination_rad;
+        stored.mag_calibrated = cal.mag_calibrated;
+    }
     // The blackbox drains here rather than in its own task because this
     // task already owns the flash handle, and two owners of a blocking
     // flash driver is not a thing that can be made safe by being careful.
@@ -1125,21 +1163,31 @@ async fn persist_task(
     loop {
         #[cfg(not(feature = "blackbox"))]
         {
-            let cfg = CAL_SAVE.wait().await;
-            match persist::flash::write(&mut flash, &cfg) {
-                Ok(()) => defmt::info!("persist: CAL SAVED to flash"),
-                Err(e) => defmt::error!("persist: cal save failed {:?}", e),
+            use embassy_futures::select::{select, Either};
+            match select(CAL_SAVE.wait(), LATENCY_SAVE.wait()).await {
+                Either::First(cal) => {
+                    merge_cal(&mut stored, cal);
+                    save(&mut flash, &stored, "CAL");
+                }
+                Either::Second(ms) => {
+                    stored.gps_latency_ms = Some(ms);
+                    save(&mut flash, &stored, "GPS latency");
+                }
             }
         }
         #[cfg(feature = "blackbox")]
         {
-            use embassy_futures::select::{select, Either};
-            match select(CAL_SAVE.wait(), BLACKBOX_LOG.receive()).await {
-                Either::First(cfg) => match persist::flash::write(&mut flash, &cfg) {
-                    Ok(()) => defmt::info!("persist: CAL SAVED to flash"),
-                    Err(e) => defmt::error!("persist: cal save failed {:?}", e),
-                },
-                Either::Second(sample) => {
+            use embassy_futures::select::{select3, Either3};
+            match select3(CAL_SAVE.wait(), LATENCY_SAVE.wait(), BLACKBOX_LOG.receive()).await {
+                Either3::First(cal) => {
+                    merge_cal(&mut stored, cal);
+                    save(&mut flash, &stored, "CAL");
+                }
+                Either3::Second(ms) => {
+                    stored.gps_latency_ms = Some(ms);
+                    save(&mut flash, &stored, "GPS latency");
+                }
+                Either3::Third(sample) => {
                     if let Err(e) = bb.append(&mut flash, &sample) {
                         // Log once, not per sample: a full log or a dead
                         // sector would otherwise emit thousands of lines
@@ -1875,6 +1923,8 @@ async fn mekf_task() {
     // Latest window mean, g: the PosKF predict input.
     let mut kf_accel_g = [0.0f32, 0.0, -1.0];
     let mut sf_run: u32 = 0;
+    // Delay-matched GPS compensation (gps_accel::DelayedCompensation).
+    let mut gps_comp = gps_accel::DelayedCompensation::new();
     let mut anchor_pending = false;
     let mut last_cal_log = Instant::now();
     let mut last_mag_log = Instant::now();
@@ -1971,8 +2021,16 @@ async fn mekf_task() {
             // GPS-accel tau 0.35 s (sim/ITERATIONS.md, iteration 23).
             let mean_g = accel_win.take(raw.accel_g());
             kf_accel_g = mean_g;
+            // The GPS acceleration describes the aircraft one delay ago: the
+            // lag of its own estimate (COMP_D0_WINDOWS) plus the receiver's
+            // latency, learned in flight (gps_latency::LatencyTracker) or
+            // stored from a previous flight. It is subtracted from the
+            // specific force of that time and rotated into the current
+            // body frame.
+            let latency_ms = GPS_COMP_LATENCY_MS.load(core::sync::atomic::Ordering::Relaxed);
+            let delay = gps_accel::COMP_D0_WINDOWS + ((latency_ms + 5) / 10) as usize;
             let accel_corrected =
-                gps_accel::compensate_specific_force_g(mean_g, gps_accel_ned, mekf.euler());
+                gps_comp.compensate(mean_g, gps_accel_ned, mekf.euler(), mekf.quaternion(), delay);
             // A window containing a clipped raw sample is biased: skip the
             // update and tell the PosKF to coast. Measured in sim-eval
             // (accel_saturation): 2/4 diverged -> 0/4.
@@ -2079,6 +2137,9 @@ async fn mekf_task() {
                                 mag_hard_iron_ut: off,
                                 declination_rad: DECLINATION_DEG.to_radians(),
                                 mag_calibrated: true,
+                                // Not written: persist_task merges only
+                                // the calibration fields.
+                                gps_latency_ms: None,
                             };
                             CAL_SAVE.signal(cfg);
                             defmt::info!(
@@ -2374,6 +2435,19 @@ async fn pos_kf_task() {
     // cannot separate a fault from turbulence reliably (sim-eval gusts),
     // so it never removes the accelerometer from the estimate.
     let mut accel_mirror = accel_mirror::AccelMirrorMonitor::new(accel_mirror::MirrorParams::DEFAULT);
+    // GPS latency for the delay-matched compensation in mekf_task:
+    // vertical channel (raw body-z specific force against the receiver's
+    // altitude), fed only while armed, where the body z axis is near
+    // vertical and the aircraft climbs and descends. Starts from the
+    // latency stored by a previous flight; a newly learned one is stored
+    // on disarm when it differs by at least LATENCY_SAVE_MIN_MS.
+    const LATENCY_SAVE_MIN_MS: u32 = 5;
+    let mut stored_latency_ms = STORED_GPS_LATENCY_MS.load(core::sync::atomic::Ordering::Relaxed);
+    let mut latency = gps_latency::LatencyTracker::new(
+        (stored_latency_ms != u32::MAX).then(|| stored_latency_ms as f32 * 1e-3),
+    );
+    let mut latency_logged = false;
+    let mut was_armed = false;
 
     let mut ticker = Ticker::every(Duration::from_millis(PERIOD_MS));
     let mut last_report = Instant::now();
@@ -2403,6 +2477,8 @@ async fn pos_kf_task() {
             last_imu = Some(imu);
             accel_mirror.push_accel([imu.accel[0], imu.accel[1]]);
         }
+        latency.tick(last_imu.map_or(-G_MPS2, |imu| imu.accel[2]));
+        let armed_now = ARMED_FLAG.load(core::sync::atomic::Ordering::Relaxed);
 
         // ---- Predict with world-frame kinematic accel ----
         // Rotate body specific force by the MEKF quaternion (body→nav),
@@ -2445,6 +2521,11 @@ async fn pos_kf_task() {
 
             let good_fix = gps.fix_quality_ok(MIN_SATS, HDOP_THRESH);
             gps_fix_now = good_fix;
+            if armed_now && good_fix {
+                if let Some(e) = gps.alt_epoch_ms {
+                    latency.on_altitude(gps.altitude_m, e, gps.epoch_wrap_ms);
+                }
+            }
 
             let pos_fresh =
                 gps.latitude != last_fused_lat || gps.longitude != last_fused_lon;
@@ -2564,6 +2645,9 @@ async fn pos_kf_task() {
                 };
                 gps_accel.update(vn, ve, dt_vel);
                 last_vel_fix_at = now_vel;
+                if let Some(e) = gps.epoch_ms {
+                    latency.on_velocity(e);
+                }
                 // accel_mirror takes the velocity before the deadband.
                 let mirror_live = ARMED_FLAG.load(core::sync::atomic::Ordering::Relaxed)
                     && HEADING_ANCHORED.load(core::sync::atomic::Ordering::Relaxed);
@@ -2594,6 +2678,31 @@ async fn pos_kf_task() {
                 last_fused_epoch = gps.epoch_ms;
             }
         }
+
+        // ---- GPS latency: publish, report, persist ----
+        GPS_COMP_LATENCY_MS.store(
+            libm::roundf(latency.latency_s() * 1000.0) as u32,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        if let (false, Some(l)) = (latency_logged, latency.learned_s()) {
+            latency_logged = true;
+            defmt::info!(
+                "GPS latency learned: {=f32} ms velocity path (altitude path {=f32} ms, arrival offset {=f32} ms)",
+                l * 1000.0,
+                latency.measured_s().unwrap_or(f32::NAN) * 1000.0,
+                latency.offset_s().unwrap_or(f32::NAN) * 1000.0,
+            );
+        }
+        if was_armed && !armed_now {
+            if let Some(l) = latency.learned_s() {
+                let ms = (libm::roundf(l * 1000.0) as u32).min(u16::MAX as u32 - 1);
+                if stored_latency_ms == u32::MAX || ms.abs_diff(stored_latency_ms) >= LATENCY_SAVE_MIN_MS {
+                    stored_latency_ms = ms;
+                    LATENCY_SAVE.signal(ms as u16);
+                }
+            }
+        }
+        was_armed = armed_now;
 
         // ---- Baro update (sensor-driven; None on non-25-Hz ticks) ----
         // The first sample seeds a *provisional* p_ref so pre-arm

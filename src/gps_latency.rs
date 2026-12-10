@@ -157,8 +157,9 @@ impl GpsLatencyEstimator {
     pub fn on_fix(&mut self, v_ned: [f32; 3], interval_s: f32) {
         if !(interval_s > 0.0) || interval_s > self.p.span_s {
             self.nfix = 0;
+        } else {
+            self.epoch_s += interval_s;
         }
-        self.epoch_s += interval_s.max(0.0);
         self.fix[self.fix_head] = (v_ned, self.epoch_s, self.ticks);
         self.fix_head = (self.fix_head + 1) % FIX_HIST;
         self.nfix = (self.nfix + 1).min(FIX_HIST);
@@ -364,8 +365,9 @@ impl AltitudeRate {
     pub fn on_fix(&mut self, alt_up_m: f32, interval_s: f32) -> Option<f32> {
         if !(interval_s > 0.0) || interval_s > self.box_ticks as f32 * TICK_S {
             self.nh = 0;
+        } else {
+            self.epoch_s += interval_s;
         }
-        self.epoch_s += interval_s.max(0.0);
         self.hist[self.h_head] = (alt_up_m, self.epoch_s);
         self.h_head = (self.h_head + 1) % ALT_HIST;
         self.nh = (self.nh + 1).min(ALT_HIST);
@@ -381,6 +383,149 @@ impl AltitudeRate {
             }
         }
         None
+    }
+}
+
+/// Baseline of the altitude channel, s. Sim-eval: 1 s gave the lowest
+/// standard error of 0.3, 0.5 and 1 s with 0.1 m altitude resolution.
+pub const ALT_BASELINE_S: f32 = 1.0;
+/// Arrival offsets averaged before the velocity-path latency is reported.
+const OFFSET_MIN_SAMPLES: u32 = 20;
+
+/// GPS latency for the GPS compensation, from the vertical channel alone:
+/// the raw body-z specific force (no attitude estimate, so no loop through
+/// the compensation this feeds) against the receiver's altitude, which
+/// both NMEA (GGA) and UBX (NAV-PVT) report.
+///
+/// The compensation needs the latency of the horizontal-velocity path.
+/// With UBX both come in one message. With NMEA, velocity (RMC) and
+/// altitude (GGA) are separate sentences of the same measurement epoch
+/// and arrive at different times; the mean arrival difference for equal
+/// epochs is measured and added.
+///
+/// Until the estimate is confident a stored value (the last flight's,
+/// from flash) stands in; with none, the latency is taken as zero.
+#[derive(Debug, Clone, Copy)]
+pub struct LatencyTracker {
+    est: GpsLatencyEstimator,
+    alt: AltitudeRate,
+    tick: u32,
+    last_alt_epoch: Option<u32>,
+    /// Ticks since the last fix given to the estimator; None before one.
+    since_est_fix: Option<u32>,
+    /// Latest (epoch, arrival tick) of each path.
+    alt_arrival: Option<(u32, u32)>,
+    vel_arrival: Option<(u32, u32)>,
+    /// Mean velocity-minus-altitude arrival offset, ticks, and its count.
+    offset_ticks: f32,
+    offset_n: u32,
+    prior_s: Option<f32>,
+}
+
+impl LatencyTracker {
+    pub fn new(prior_s: Option<f32>) -> Self {
+        Self {
+            est: GpsLatencyEstimator::new(LatencyParams::DEFAULT),
+            alt: AltitudeRate::new(ALT_BASELINE_S),
+            tick: 0,
+            last_alt_epoch: None,
+            since_est_fix: None,
+            alt_arrival: None,
+            vel_arrival: None,
+            offset_ticks: 0.0,
+            offset_n: 0,
+            prior_s,
+        }
+    }
+
+    /// Once per estimator tick (TICK_S), with this tick's mean body-z
+    /// specific force, m/s² (FRD; -g in hover).
+    pub fn tick(&mut self, sf_body_z_mps2: f32) {
+        let a_down = sf_body_z_mps2 + crate::attitude_mekf::G_MPS2;
+        let a = self.alt.push_accel(a_down);
+        self.est.push_accel([0.0, 0.0, a]);
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(n) = self.since_est_fix.as_mut() {
+            *n = n.saturating_add(1);
+        }
+    }
+
+    /// An altitude (up, m) with its measurement epoch, ms, wrapping at
+    /// `wrap_ms`. Repeats of the last epoch are ignored. Feed it only while
+    /// the specific force is the vertical (near level, in flight).
+    pub fn on_altitude(&mut self, alt_up_m: f32, epoch_ms: u32, wrap_ms: u32) {
+        if self.last_alt_epoch == Some(epoch_ms) {
+            return;
+        }
+        // A gap or reset (no delta) restarts both histories.
+        let interval = match self.last_alt_epoch {
+            Some(p) => crate::drivers::nmea::epoch_delta_s(p, epoch_ms, wrap_ms).unwrap_or(f32::INFINITY),
+            None => f32::INFINITY,
+        };
+        self.last_alt_epoch = Some(epoch_ms);
+        self.note_arrival(true, epoch_ms);
+        if let Some(vd) = self.alt.on_fix(alt_up_m, interval) {
+            let since = match self.since_est_fix {
+                Some(n) if interval.is_finite() => n as f32 * TICK_S,
+                _ => f32::INFINITY,
+            };
+            // The estimator wants the epoch interval, not arrival ticks:
+            // pass the epoch interval when it is one fix, else restart.
+            let dt = if since.is_finite() && (since - interval).abs() < 0.5 * interval { interval } else { f32::INFINITY };
+            self.est.on_fix([0.0, 0.0, vd], dt);
+            self.since_est_fix = Some(0);
+        }
+    }
+
+    /// A horizontal velocity with its measurement epoch, ms (arrival only).
+    pub fn on_velocity(&mut self, epoch_ms: u32) {
+        self.note_arrival(false, epoch_ms);
+    }
+
+    fn note_arrival(&mut self, altitude: bool, epoch: u32) {
+        let now = (epoch, self.tick);
+        let other = if altitude {
+            self.alt_arrival = Some(now);
+            self.vel_arrival
+        } else {
+            self.vel_arrival = Some(now);
+            self.alt_arrival
+        };
+        if let Some((e, t)) = other {
+            if e == epoch {
+                let d = self.tick.wrapping_sub(t) as i32 as f32;
+                let off = if altitude { -d } else { d };
+                self.offset_n = self.offset_n.saturating_add(1);
+                let k = 1.0 / (self.offset_n.min(50) as f32);
+                self.offset_ticks += (off - self.offset_ticks) * k;
+            }
+        }
+    }
+
+    /// Altitude-path latency, s, once confident.
+    pub fn measured_s(&self) -> Option<f32> {
+        self.est.latency_s()
+    }
+
+    /// Velocity-path latency, s, once confident and the arrival offset is
+    /// known; None otherwise.
+    pub fn learned_s(&self) -> Option<f32> {
+        let l = self.est.latency_s()?;
+        (self.offset_n >= OFFSET_MIN_SAMPLES).then(|| (l + self.offset_ticks * TICK_S).max(0.0))
+    }
+
+    /// The latency the compensation uses: learned, else the stored prior,
+    /// else zero.
+    pub fn latency_s(&self) -> f32 {
+        self.learned_s().or(self.prior_s).unwrap_or(0.0)
+    }
+
+    pub fn raw(&self) -> Option<(f32, f32)> {
+        self.est.raw()
+    }
+
+    pub fn offset_s(&self) -> Option<f32> {
+        (self.offset_n >= OFFSET_MIN_SAMPLES).then(|| self.offset_ticks * TICK_S)
     }
 }
 
@@ -504,6 +649,43 @@ mod tests {
         }
         let (got, se) = e.raw().unwrap();
         assert!(se < 0.02 && (got - lat as f32 * TICK_S).abs() < 0.015, "{got} {se}");
+    }
+
+    /// The tracker end to end: NMEA-style epochs, altitude arriving 30 ms
+    /// before velocity for the same epoch, true altitude latency 0.15 s.
+    /// Velocity-path latency = 0.15 + 0.03.
+    #[test]
+    fn tracker_learns_the_velocity_path_latency() {
+        let mut tr = LatencyTracker::new(Some(0.1));
+        assert_eq!(tr.latency_s(), 0.1);
+        let (lat, off) = (15usize, 3usize);
+        let (mut v, mut h) = (0.0f32, 50.0f32);
+        let mut hist = [0.0f32; 64];
+        let mut seed = 3u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        for k in 0..6000usize {
+            let t = k as f32 * TICK_S;
+            let a = 3.0 * libm::sinf(0.9 * t) + 1.5 * libm::sinf(2.3 * t + 0.4); // down
+            v += a * TICK_S;
+            h -= v * TICK_S;
+            hist[k % 64] = h;
+            tr.tick(a - crate::attitude_mekf::G_MPS2);
+            // Measured at k - lat (a multiple of 10), epoch in ms.
+            if k >= lat && (k - lat) % 10 == 0 {
+                let hm = libm::roundf((hist[(k - lat) % 64] + 0.1 * rnd()) * 10.0) / 10.0;
+                tr.on_altitude(hm, ((k - lat) * 10) as u32, 86_400_000);
+            }
+            if k >= lat + off && (k - lat - off) % 10 == 0 {
+                tr.on_velocity(((k - lat - off) * 10) as u32);
+            }
+        }
+        let got = tr.learned_s().unwrap_or_else(|| panic!("{:?} {:?}", tr.raw(), tr.offset_s()));
+        assert!((tr.offset_s().unwrap() - 0.03).abs() < 1e-4, "{:?}", tr.offset_s());
+        assert!((got - 0.18).abs() < 0.015, "{got} {:?}", tr.raw());
+        assert_eq!(tr.latency_s(), got);
     }
 
     #[test]

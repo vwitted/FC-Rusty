@@ -45,14 +45,14 @@ use crate::attitude_mekf::{
     ACCEL_DECIMATION, G_MPS2,
 };
 use crate::accel_mirror::{AccelMirrorMonitor, MirrorParams};
-use crate::gps_latency::{AltitudeRate, GpsLatencyEstimator, LatencyParams, TICK_S};
+use crate::gps_latency::{AltitudeRate, GpsLatencyEstimator, LatencyParams, LatencyTracker, TICK_S};
 use crate::control::altitude::AltitudeController;
 use crate::control::mixer::{ControlDemand, Mixer, QUAD_X};
 use crate::control::mpc::{AttitudeMpc, MpcModel};
 use crate::control::pid::RatePidController;
 use crate::control::position::{PositionController, PositionGains};
 use crate::estimation::{gps_velocity_ned, range_to_vertical, PosKf, PosKfParams, RangeFuse, RangeFusionParams};
-use crate::gps_accel::{compensate_specific_force_g, GpsAccelEstimator};
+use crate::gps_accel::GpsAccelEstimator;
 use crate::imu_filter::{Biquad, ImuFilterParams};
 use crate::sim::degrade::{Degradation, Degrader};
 use crate::sim::harness::{FailCause, Rates, Tunables, FLYAWAY_MARGIN_M};
@@ -163,6 +163,10 @@ pub struct EstParams {
     /// taken from `comp_delay_source`. D = 0 is the firmware today.
     pub comp_delay_d0_windows: u32,
     pub comp_delay_source: DelaySource,
+    /// Stored latency (the last flight's, from flash) used by
+    /// gps_latency::LatencyTracker until its estimate is confident, s.
+    /// Negative = none stored (first flight).
+    pub latency_prior_s: f32,
 }
 
 /// Where the latency part of the compensation delay comes from.
@@ -171,12 +175,12 @@ pub enum DelaySource {
     None,
     /// The scenario's true GPS latency (oracle).
     Truth,
-    /// gps_latency's estimate once confident; none before.
+    /// gps_latency::LatencyTracker, fed as main.rs feeds it: learned,
+    /// else the stored prior, else none.
     Estimate,
 }
 
-/// Update windows held for delay matching (10 ms each).
-const COMP_HISTORY: usize = 128;
+
 
 impl EstParams {
     /// What main.rs constructs today.
@@ -210,8 +214,9 @@ impl EstParams {
             latency_raw_body_z: true,
             latency_gyro_pull_tau_s: 0.0,
             latency_alt_baseline_s: 1.0,
-            comp_delay_d0_windows: 0,
-            comp_delay_source: DelaySource::None,
+            comp_delay_d0_windows: crate::gps_accel::COMP_D0_WINDOWS as u32,
+            comp_delay_source: DelaySource::Estimate,
+            latency_prior_s: -1.0,
         }
     }
 }
@@ -412,6 +417,10 @@ pub struct EstRun {
     pub latency_raw: Option<(f32, f32)>,
     pub latency_confident_t: Option<f32>,
     pub latency_at_confident_s: f32,
+    /// gps_latency::LatencyTracker (the compensation's source): when it
+    /// first learned a latency, and the latency in use at the end, s.
+    pub tracker_learned_t: Option<f32>,
+    pub tracker_latency_s: f32,
 }
 
 /// Chi-square 95 % quantiles for 1, 2, 3 and 6 degrees of freedom.
@@ -588,11 +597,8 @@ pub fn run_traced(
     let mut pending_baro = None;
     let mut last_fix_t = 0.0f32;
     let mut accel_dec = AccelDecimator::new();
-    // (specific force g, euler, quaternion) per update window, newest at
-    // comp_head - 1.
-    let mut comp_hist = [([0.0f32; 3], [0.0f32; 3], [1.0f32, 0.0, 0.0, 0.0]); COMP_HISTORY];
-    let mut comp_head = 0usize;
-    let mut comp_len = 0usize;
+    let mut comp = crate::gps_accel::DelayedCompensation::new();
+    let mut tracker = LatencyTracker::new((p.latency_prior_s >= 0.0).then_some(p.latency_prior_s));
     let mut a_kf = [0.0f32; 3];
     let mut clipped_in_window = false;
     let mut kf_coast = false;
@@ -715,24 +721,11 @@ pub fn run_traced(
             let lat_windows = match p.comp_delay_source {
                 DelaySource::None => 0,
                 DelaySource::Truth => libm::roundf(sc.gps_latency_s / dt_outer) as usize,
-                DelaySource::Estimate => latency.latency_s().map_or(0, |l| libm::roundf(l / dt_outer) as usize),
+                DelaySource::Estimate => libm::roundf(tracker.latency_s() / dt_outer) as usize,
             };
             let d = p.comp_delay_d0_windows as usize + lat_windows;
-            assert!(d < COMP_HISTORY, "compensation delay {d} windows exceeds the history");
-            comp_hist[comp_head] = (a_g, mekf.euler(), mekf.quaternion());
-            comp_head = (comp_head + 1) % COMP_HISTORY;
-            comp_len = (comp_len + 1).min(COMP_HISTORY);
-            let a_c = if d == 0 {
-                compensate_specific_force_g(a_g, gps_accel.accel_ned(), mekf.euler())
-            } else {
-                // Before D windows are held, the oldest stands in (start-up only).
-                let (a_then, e_then, q_then) = comp_hist[(comp_head + 2 * COMP_HISTORY - 1 - d.min(comp_len - 1)) % COMP_HISTORY];
-                let c = compensate_specific_force_g(a_then, gps_accel.accel_ned(), e_then);
-                // Body(then) -> nav -> body(now).
-                let n = quat_rotate(q_then, c);
-                let q = mekf.quaternion();
-                quat_rotate([q[0], -q[1], -q[2], -q[3]], n)
-            };
+            assert!(d < crate::gps_accel::COMP_HISTORY, "compensation delay {d} windows exceeds the history");
+            let a_c = comp.compensate(a_g, gps_accel.accel_ned(), mekf.euler(), mekf.quaternion(), d);
             if specific_force_implausible([m[0] / G_MPS2, m[1] / G_MPS2, m[2] / G_MPS2]) {
                 sf_run = sf_run.saturating_add(1);
             } else {
@@ -857,6 +850,7 @@ pub fn run_traced(
                 a_lat[2] = alt_rate.push_accel(a_lat[2]);
             }
             latency.push_accel(a_lat);
+            tracker.tick(a_kf[2]);
             let a_w = if kf_coast { [0.0; 3] } else { [sf_w[0], sf_w[1], sf_w[2] + G_MPS2] };
             if kf_coast {
                 kf.predict_with_sigma(a_w, dt_outer, p.poskf.coast_sigma_a);
@@ -915,6 +909,12 @@ pub fn run_traced(
                         out.latency_at_confident_s = l;
                     }
                 }
+                tracker.on_altitude(fix.altitude_nmea_m, fix.epoch_ms, crate::drivers::nmea::NMEA_EPOCH_WRAP_MS);
+                tracker.on_velocity(fix.epoch_ms);
+                if out.tracker_learned_t.is_none() && tracker.learned_s().is_some() {
+                    out.tracker_learned_t = Some(t);
+                }
+                out.tracker_latency_s = tracker.latency_s();
                 gps_accel.update(vn, ve, t - last_fix_t);
                 last_fix_t = t;
             }
