@@ -78,6 +78,26 @@ pub struct GpsFix {
     /// Noisy world-NED velocity, m/s. Error is independent of the position
     /// error, because the underlying observables are.
     pub velocity_ned: [f32; 3],
+    /// Altitude up, m, as an NMEA GGA field: truth plus a slowly varying
+    /// error and fix-to-fix jitter, rounded to the reported resolution.
+    /// Drawn from its own generator, so adding it changed no other stream.
+    pub altitude_nmea_m: f32,
+}
+
+/// Model of the GGA altitude. The slow error is white noise through two
+/// first-order lags (smooth, as a receiver's position error is over
+/// seconds), scaled to `slow_sigma_m`; `jitter_m` is white per fix.
+/// Values are assumptions, not measured on the SE100.
+#[derive(Debug, Clone, Copy)]
+pub struct NmeaAltitudeParams {
+    pub slow_sigma_m: f32,
+    pub slow_tau_s: f32,
+    pub jitter_m: f32,
+    pub resolution_m: f32,
+}
+
+impl NmeaAltitudeParams {
+    pub const DEFAULT: Self = Self { slow_sigma_m: 2.0, slow_tau_s: 20.0, jitter_m: 0.05, resolution_m: 0.1 };
 }
 
 pub struct GpsSim {
@@ -95,6 +115,10 @@ pub struct GpsSim {
     /// Fixes measured but not yet delivered, oldest first: (due, fix).
     queue: [(f32, GpsFix); GPS_QUEUE],
     queued: usize,
+    alt: NmeaAltitudeParams,
+    alt_rng: Rng,
+    /// Two-stage lag states of the slow altitude error.
+    alt_s: [f32; 2],
 }
 
 /// Pending fixes held for latency: 16 covers 1.6 s at 10 Hz.
@@ -132,8 +156,11 @@ impl GpsSim {
             rng: Rng::new(seed),
             latency_s: 0.0,
             now: 0.0,
-            queue: [(0.0, GpsFix { position_ned: [0.0; 3], velocity_ned: [0.0; 3] }); GPS_QUEUE],
+            queue: [(0.0, GpsFix { position_ned: [0.0; 3], velocity_ned: [0.0; 3], altitude_nmea_m: 0.0 }); GPS_QUEUE],
             queued: 0,
+            alt: NmeaAltitudeParams::DEFAULT,
+            alt_rng: Rng::new(seed ^ 0xA171_7DE0),
+            alt_s: [0.0; 2],
         }
     }
 
@@ -142,6 +169,10 @@ impl GpsSim {
     /// measurement time.
     pub fn set_latency(&mut self, latency_s: f32) {
         self.latency_s = latency_s.max(0.0);
+    }
+
+    pub fn set_nmea_altitude(&mut self, p: NmeaAltitudeParams) {
+        self.alt = p;
     }
 
     /// Advance `dt` seconds. If a new fix is due, return `Some([x, y, z])`
@@ -187,7 +218,22 @@ impl GpsSim {
         }
         self.time_accum -= self.period;
 
+        // Slow altitude error: each lag a = exp(-period/tau); the second
+        // stage's stationary variance is (1+a²)/(1-a²)³·(1-a)⁴ σ_w² for
+        // input σ_w through two identical gains (1-a); scale σ_w to the
+        // requested σ.
+        let a = libm::expf(-self.period / self.alt.slow_tau_s.max(1e-3));
+        let k = (1.0 - a) * (1.0 - a);
+        let var2 = (1.0 + a * a) / ((1.0 - a * a) * (1.0 - a * a) * (1.0 - a * a)) * k * k;
+        let sw = self.alt.slow_sigma_m / libm::sqrtf(var2.max(1e-30));
+        self.alt_s[0] = a * self.alt_s[0] + (1.0 - a) * sw * self.alt_rng.normal();
+        self.alt_s[1] = a * self.alt_s[1] + (1.0 - a) * self.alt_s[0];
+        let alt = -truth_ned[2] + self.alt_s[1] + self.alt.jitter_m * self.alt_rng.normal();
+        let altitude_nmea_m =
+            if self.alt.resolution_m > 0.0 { libm::roundf(alt / self.alt.resolution_m) * self.alt.resolution_m } else { alt };
+
         Some(GpsFix {
+            altitude_nmea_m,
             position_ned: [
                 truth_ned[0] + self.sigma_h * self.rng.normal(),
                 truth_ned[1] + self.sigma_h * self.rng.normal(),

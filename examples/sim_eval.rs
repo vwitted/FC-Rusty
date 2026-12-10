@@ -200,7 +200,11 @@ fn apply_param(p: &mut EstParams, k: &str, v: &Val) -> bool {
             p.latency.axes = [x[0] != 0.0, x[1] != 0.0, x[2] != 0.0];
         }
         "latency.span_s" => p.latency.span_s = x(),
+        "est.latency_raw_body_z" => p.latency_raw_body_z = v.boolean(k),
         "latency.window_tau_s" => p.latency.window_tau_s = x(),
+        "latency.fit_heading" => p.latency.fit_heading = v.boolean(k),
+        "est.latency_gyro_pull_tau_s" => p.latency_gyro_pull_tau_s = x(),
+        "est.latency_alt_baseline_s" => p.latency_alt_baseline_s = x(),
         "mirror.hp_tau_s" => p.mirror.hp_tau_s = x(),
         "mirror.window_tau_s" => p.mirror.window_tau_s = x(),
         "mirror.warmup_fixes" => p.mirror.warmup_fixes = x() as u32,
@@ -337,6 +341,9 @@ fn load_scenario(path: &str, overrides: &BTreeMap<String, Val>) -> Scenario {
             "start_yaw_deg" => sc.start_yaw_deg = v.num(k),
             "control_on_truth" => sc.control_on_truth = v.boolean(k),
             "gps_latency_s" => sc.gps_latency_s = v.num(k),
+            "gps.alt_jitter_m" => sc.gps_alt.jitter_m = v.num(k),
+            "gps.alt_resolution_m" => sc.gps_alt.resolution_m = v.num(k),
+            "gps.alt_slow_sigma_m" => sc.gps_alt.slow_sigma_m = v.num(k),
             "wind.turb_sigma" => sc.wind.turb_sigma = v.vec3(k),
             "wind.turb_tau_s" => sc.wind.turb_tau_s = v.num(k),
             "wind.gusts" => {

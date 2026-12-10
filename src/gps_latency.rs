@@ -61,13 +61,24 @@ pub struct LatencyParams {
     /// estimates spread 0.13-0.23 s across seeds, 0.205-0.216 with the
     /// true acceleration. Vertical acceleration depends on tilt only to
     /// second order: 0.194-0.204 s, standard error ~7 ms, in flights with
-    /// climbs and descents. Needs the receiver's vertical velocity (UBX
-    /// NAV-PVT velD; NMEA has none).
+    /// climbs and descents. Takes the receiver's vertical velocity (UBX
+    /// NAV-PVT velD) or, for NMEA, the altitude through `AltitudeRate`
+    /// (sim-eval: same spread, ~0.7 s later to confidence).
     pub axes: [bool; 3],
+    /// With both horizontal axes selected: fit a complex gain z per lag,
+    /// Δv_gps ≈ z·Δv_imu in N + iE, instead of requiring z = 1. The fit
+    /// absorbs an unknown heading of the IMU frame (yaw relative to boot
+    /// before the magnetometer anchors it) and a thrust scale error.
+    pub fit_heading: bool,
 }
 
 impl LatencyParams {
-    pub const DEFAULT: Self = Self { window_tau_s: 60.0, max_se_s: 0.01, min_fixes: 100, span_s: 1.0, axes: [false, false, true] };
+    pub const DEFAULT: Self =
+        Self { window_tau_s: 60.0, max_se_s: 0.01, min_fixes: 100, span_s: 1.0, axes: [false, false, true], fit_heading: false };
+
+    fn fitted(&self) -> bool {
+        self.fit_heading && self.axes[0] && self.axes[1]
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +98,13 @@ pub struct GpsLatencyEstimator {
     /// Σw·r, Σw·r² per lag (both axes summed in the second), W.
     s1: [[f32; 3]; N_LAGS],
     s2: [f32; N_LAGS],
+    /// Fitted horizontal channel (complex N + iE): Σg, Σ|g|² (lag
+    /// independent); per lag Σi, Σ|i|², Σ g·conj(i).
+    hg: [f32; 2],
+    hgg: f32,
+    hi: [[f32; 2]; N_LAGS],
+    hii: [f32; N_LAGS],
+    hgi: [[f32; 2]; N_LAGS],
     w: f32,
     fixes: u32,
     last: Option<(f32, f32)>,
@@ -105,6 +123,11 @@ impl GpsLatencyEstimator {
             epoch_s: 0.0,
             s1: [[0.0; 3]; N_LAGS],
             s2: [0.0; N_LAGS],
+            hg: [0.0; 2],
+            hgg: 0.0,
+            hi: [[0.0; 2]; N_LAGS],
+            hii: [0.0; N_LAGS],
+            hgi: [[0.0; 2]; N_LAGS],
             w: 0.0,
             fixes: 0,
             last: None,
@@ -155,11 +178,27 @@ impl GpsLatencyEstimator {
         }
         let dv: [f32; 3] = core::array::from_fn(|i| v_ned[i] - v0[i]);
         let decay = libm::expf(-interval_s / self.p.window_tau_s);
+        let fitted = self.p.fitted();
+        if fitted {
+            self.hg = [decay * self.hg[0] + dv[0], decay * self.hg[1] + dv[1]];
+            self.hgg = decay * self.hgg + dv[0] * dv[0] + dv[1] * dv[1];
+        }
         for l in 0..N_LAGS {
             let iv = self.imu_dv(l, n);
+            if fitted {
+                let h = &mut self.hi[l];
+                *h = [decay * h[0] + iv[0], decay * h[1] + iv[1]];
+                self.hii[l] = decay * self.hii[l] + iv[0] * iv[0] + iv[1] * iv[1];
+                let c = &mut self.hgi[l];
+                *c = [
+                    decay * c[0] + dv[0] * iv[0] + dv[1] * iv[1],
+                    decay * c[1] + dv[1] * iv[0] - dv[0] * iv[1],
+                ];
+            }
             let mut r2 = 0.0;
             for i in 0..3 {
-                let r = if self.p.axes[i] { dv[i] - iv[i] } else { 0.0 };
+                let direct = self.p.axes[i] && !(fitted && i < 2);
+                let r = if direct { dv[i] - iv[i] } else { 0.0 };
                 self.s1[l][i] = decay * self.s1[l][i] + r;
                 r2 += r * r;
             }
@@ -176,7 +215,36 @@ impl GpsLatencyEstimator {
 
     fn cost(&self, l: usize) -> f32 {
         let m = self.s1[l].iter().map(|x| x * x).sum::<f32>() / self.w;
-        (self.s2[l] - m).max(0.0)
+        let mut j = (self.s2[l] - m).max(0.0);
+        if self.p.fitted() {
+            // Mean-removed sums, then the residual of the best complex gain:
+            // S_gg - |C|²/S_ii.
+            let w = self.w;
+            let (g, i) = (self.hg, self.hi[l]);
+            let sgg = self.hgg - (g[0] * g[0] + g[1] * g[1]) / w;
+            let sii = self.hii[l] - (i[0] * i[0] + i[1] * i[1]) / w;
+            let cr = self.hgi[l][0] - (g[0] * i[0] + g[1] * i[1]) / w;
+            let ci = self.hgi[l][1] - (g[1] * i[0] - g[0] * i[1]) / w;
+            let fit = if sii > 1e-9 { (cr * cr + ci * ci) / sii } else { 0.0 };
+            j += (sgg - fit).max(0.0);
+        }
+        j
+    }
+
+    /// Fitted horizontal gain at the current estimate: (magnitude, angle
+    /// rad), GPS frame relative to the IMU frame. None unless fitted.
+    pub fn heading_fit(&self) -> Option<(f32, f32)> {
+        let (lat, _) = self.last?;
+        if !self.p.fitted() || self.w <= 2.0 {
+            return None;
+        }
+        let l = libm::roundf(lat / TICK_S).clamp(0.0, MAX_LAG_TICKS as f32) as usize;
+        let w = self.w;
+        let (g, i) = (self.hg, self.hi[l]);
+        let sii = self.hii[l] - (i[0] * i[0] + i[1] * i[1]) / w;
+        let cr = self.hgi[l][0] - (g[0] * i[0] + g[1] * i[1]) / w;
+        let ci = self.hgi[l][1] - (g[1] * i[0] - g[0] * i[1]) / w;
+        (sii > 1e-9).then(|| (libm::sqrtf(cr * cr + ci * ci) / sii, libm::atan2f(ci, cr)))
     }
 
     /// (latency s, standard error s) from the current sums.
@@ -221,6 +289,98 @@ impl GpsLatencyEstimator {
 
     pub fn fixes(&self) -> u32 {
         self.fixes
+    }
+}
+
+/// Vertical channel from altitude alone (NMEA GGA has no vertical
+/// velocity). The GPS side is the altitude difference over a baseline T,
+/// v̄(t) = -(h(t) - h(t - T))/T (down positive); the IMU side is the
+/// vertical acceleration averaged over the last T. The change of v̄ over
+/// a span equals the integral of the averaged acceleration over the same
+/// span exactly, so the pair feeds `GpsLatencyEstimator` unchanged and
+/// the lag it finds is still the latency. Differencing over T rather than
+/// one fix interval divides the altitude's rounding and jitter by T.
+pub const ALT_MAX_BOX_TICKS: usize = 100;
+const ALT_HIST: usize = 32;
+
+#[derive(Debug, Clone, Copy)]
+pub struct AltitudeRate {
+    box_ticks: usize,
+    a: [f32; ALT_MAX_BOX_TICKS],
+    head: usize,
+    sum: f32,
+    filled: usize,
+    /// Previous tick's average, for the trapezoid.
+    prev: Option<f32>,
+    /// (altitude up m, epoch s), newest at `h_head - 1`.
+    hist: [(f32, f32); ALT_HIST],
+    h_head: usize,
+    nh: usize,
+    epoch_s: f32,
+}
+
+impl AltitudeRate {
+    /// `baseline_s`: T, rounded to whole ticks, at most ALT_MAX_BOX_TICKS.
+    pub fn new(baseline_s: f32) -> Self {
+        let box_ticks = (libm::roundf(baseline_s / TICK_S) as usize).clamp(1, ALT_MAX_BOX_TICKS);
+        Self {
+            box_ticks,
+            a: [0.0; ALT_MAX_BOX_TICKS],
+            head: 0,
+            sum: 0.0,
+            filled: 0,
+            prev: None,
+            hist: [(0.0, 0.0); ALT_HIST],
+            h_head: 0,
+            nh: 0,
+            epoch_s: 0.0,
+        }
+    }
+
+    /// One tick's vertical kinematic acceleration (down positive), m/s²,
+    /// the mean over the tick. Returns, for `push_accel`, the trapezoid of
+    /// the baseline average at this tick's end and the previous one's: the
+    /// estimator sums its input as a rectangle per tick, which is exact for
+    /// a tick-mean acceleration but half a tick late for the baseline
+    /// average, a continuous function sampled at the tick's end.
+    pub fn push_accel(&mut self, a_d: f32) -> f32 {
+        if self.filled == self.box_ticks {
+            self.sum -= self.a[self.head];
+        } else {
+            self.filled += 1;
+        }
+        self.a[self.head] = a_d;
+        self.sum += a_d;
+        self.head = (self.head + 1) % self.box_ticks;
+        let cur = self.sum / self.filled as f32;
+        let out = 0.5 * (cur + self.prev.unwrap_or(cur));
+        self.prev = Some(cur);
+        out
+    }
+
+    /// A fix's altitude (up, m) and the interval since the previous fix's
+    /// measurement. Returns v̄ (down positive, m/s) once a fix one
+    /// baseline earlier, to within half a tick, is held; a gap restarts.
+    pub fn on_fix(&mut self, alt_up_m: f32, interval_s: f32) -> Option<f32> {
+        if !(interval_s > 0.0) || interval_s > self.box_ticks as f32 * TICK_S {
+            self.nh = 0;
+        }
+        self.epoch_s += interval_s.max(0.0);
+        self.hist[self.h_head] = (alt_up_m, self.epoch_s);
+        self.h_head = (self.h_head + 1) % ALT_HIST;
+        self.nh = (self.nh + 1).min(ALT_HIST);
+        let t = self.box_ticks as f32 * TICK_S;
+        for k in 1..self.nh {
+            let (h0, e0) = self.hist[(self.h_head + ALT_HIST - 1 - k) % ALT_HIST];
+            let d = self.epoch_s - e0;
+            if (d - t).abs() <= 0.5 * TICK_S {
+                return (self.filled == self.box_ticks).then(|| -(alt_up_m - h0) / t);
+            }
+            if d > t {
+                break;
+            }
+        }
+        None
     }
 }
 
@@ -277,6 +437,73 @@ mod tests {
     fn stays_unconfident_without_manoeuvres() {
         let e = run(20, 0.05, false);
         assert!(e.latency_s().is_none(), "{:?}", e.raw());
+    }
+
+    /// IMU frame rotated 40° from north and 10% low in scale, horizontal
+    /// manoeuvres only: the fitted channel recovers the delay and the
+    /// rotation.
+    #[test]
+    fn fitted_horizontal_channel_absorbs_an_unknown_heading() {
+        let p = LatencyParams { axes: [true, true, false], fit_heading: true, ..LatencyParams::DEFAULT };
+        let mut e = GpsLatencyEstimator::new(p);
+        let (s, c) = libm::sincosf(40.0f32.to_radians());
+        let lat = 17usize;
+        let mut v = [0.0f32; 2];
+        let mut hist = [[0.0f32; 2]; 64];
+        for k in 0..6000usize {
+            let t = k as f32 * TICK_S;
+            let a = [2.0 * libm::sinf(1.3 * t) + libm::sinf(3.1 * t), 1.5 * libm::sinf(0.7 * t + 1.0)];
+            v = [v[0] + a[0] * TICK_S, v[1] + a[1] * TICK_S];
+            hist[k % 64] = v;
+            // World = R(40°)·imu, so imu = R(-40°)·world, scaled 0.9.
+            let ai = [0.9 * (c * a[0] + s * a[1]) + 0.05, 0.9 * (-s * a[0] + c * a[1])];
+            e.push_accel([ai[0], ai[1], 0.0]);
+            if k % 10 == 0 && k > lat {
+                let vm = hist[(k - lat) % 64];
+                e.on_fix([vm[0], vm[1], 0.0], 0.1);
+            }
+        }
+        let got = e.latency_s().expect("confident");
+        assert!((got - lat as f32 * TICK_S).abs() < 0.006, "{got}");
+        let (mag, ang) = e.heading_fit().unwrap();
+        assert!((mag - 1.0 / 0.9).abs() < 0.02, "{mag}");
+        assert!((ang.to_degrees() - 40.0).abs() < 1.0, "{}", ang.to_degrees());
+    }
+
+    /// Vertical manoeuvres, altitude only, with jitter, rounded to 0.1 m
+    /// and reported late: the altitude-rate pair recovers the delay.
+    /// Without rounding the recovery is exact (checked: 0.2200 s).
+    #[test]
+    fn altitude_rate_channel_recovers_the_delay() {
+        let mut e = GpsLatencyEstimator::new(LatencyParams::DEFAULT);
+        let mut ar = AltitudeRate::new(1.0);
+        let lat = 22usize;
+        let (mut v, mut h) = (0.0f32, 50.0f32);
+        let mut hist = [0.0f32; 64];
+        let mut last_fix = None;
+        let mut seed = 7u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        for k in 0..6000usize {
+            let t = k as f32 * TICK_S;
+            let a = 1.2 * libm::sinf(0.9 * t) + 0.6 * libm::sinf(2.3 * t + 0.4); // down
+            v += a * TICK_S;
+            h -= v * TICK_S;
+            hist[k % 64] = h;
+            e.push_accel([0.0, 0.0, ar.push_accel(a + 0.03)]);
+            if k % 10 == 0 && k > lat {
+                let hm = libm::roundf((hist[(k - lat) % 64] + 0.1 * rnd()) * 10.0) / 10.0;
+                if let Some(vd) = ar.on_fix(hm, 0.1) {
+                    let dt = last_fix.map_or(0.1, |k0: usize| (k - k0) as f32 * TICK_S);
+                    e.on_fix([0.0, 0.0, vd], dt);
+                    last_fix = Some(k);
+                }
+            }
+        }
+        let (got, se) = e.raw().unwrap();
+        assert!(se < 0.02 && (got - lat as f32 * TICK_S).abs() < 0.015, "{got} {se}");
     }
 
     #[test]

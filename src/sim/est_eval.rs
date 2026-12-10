@@ -45,7 +45,7 @@ use crate::attitude_mekf::{
     ACCEL_DECIMATION, G_MPS2,
 };
 use crate::accel_mirror::{AccelMirrorMonitor, MirrorParams};
-use crate::gps_latency::{GpsLatencyEstimator, LatencyParams};
+use crate::gps_latency::{AltitudeRate, GpsLatencyEstimator, LatencyParams, TICK_S};
 use crate::control::altitude::AltitudeController;
 use crate::control::mixer::{ControlDemand, Mixer, QUAD_X};
 use crate::control::mpc::{AttitudeMpc, MpcModel};
@@ -57,7 +57,7 @@ use crate::imu_filter::{Biquad, ImuFilterParams};
 use crate::sim::degrade::{Degradation, Degrader};
 use crate::sim::harness::{FailCause, Rates, Tunables, FLYAWAY_MARGIN_M};
 use crate::sim::mag_sim::{MagSim, MagSimParams};
-use crate::sim::sensors::{BaroSim, GpsSim, RangeSim, RangeSimParams, Terrain, WindParams, WindSim};
+use crate::sim::sensors::{BaroSim, GpsSim, NmeaAltitudeParams, RangeSim, RangeSimParams, Terrain, WindParams, WindSim};
 use crate::sim::{MotorForces, QuadParams, QuadSim};
 
 use core::f32::consts::PI;
@@ -142,6 +142,19 @@ pub struct EstParams {
     /// TRUE attitude and true specific force (isolates estimator error).
     pub latency_truth_input: bool,
     pub latency: LatencyParams,
+    /// Feed the latency estimator's vertical channel the raw body-z
+    /// specific force (+g), with no attitude at all.
+    pub latency_raw_body_z: bool,
+    /// Horizontal channel from a gyro-propagated attitude (bias-corrected
+    /// gyro, pulled toward the MEKF attitude with this time constant, s)
+    /// rotating the raw specific force, instead of the MEKF attitude.
+    /// 0 = off. The MEKF tilt error under latency is a lagged copy of the
+    /// acceleration; the pull passes only its slow part.
+    pub latency_gyro_pull_tau_s: f32,
+    /// Vertical channel from the NMEA altitude over this baseline, s
+    /// (gps_latency::AltitudeRate), instead of the receiver's vertical
+    /// velocity. 0 = off.
+    pub latency_alt_baseline_s: f32,
 }
 
 impl EstParams {
@@ -173,6 +186,9 @@ impl EstParams {
             mirror_kf_zero_xy: false,
             latency_truth_input: false,
             latency: LatencyParams::DEFAULT,
+            latency_raw_body_z: false,
+            latency_gyro_pull_tau_s: 0.0,
+            latency_alt_baseline_s: 0.0,
         }
     }
 }
@@ -246,6 +262,8 @@ pub struct EstScenario {
     pub wind: WindParams,
     /// GPS fix delivery delay, s (receiver solution plus transport).
     pub gps_latency_s: f32,
+    /// GGA altitude model (sensors::GpsFix::altitude_nmea_m).
+    pub gps_alt: NmeaAltitudeParams,
 }
 
 impl EstScenario {
@@ -284,6 +302,7 @@ impl EstScenario {
             start_yaw_deg: 0.0,
             wind: WindParams::OFF,
             gps_latency_s: 0.0,
+            gps_alt: NmeaAltitudeParams::DEFAULT,
         }
     }
 }
@@ -504,6 +523,9 @@ pub fn run_traced(
         seed ^ 0x6750_5300,
     );
     gps.set_latency(sc.gps_latency_s);
+    gps.set_nmea_altitude(sc.gps_alt);
+    let mut alt_rate = AltitudeRate::new(p.latency_alt_baseline_s.max(TICK_S));
+    let mut lat_last_t: Option<f32> = None;
     let mut wind = WindSim::new(sc.wind, seed ^ 0x3714_D000);
     let mut baro = BaroSim::new(
         25.0,
@@ -535,6 +557,8 @@ pub fn run_traced(
         mekf.update_accel([0.0, 0.0, -1.0]);
     }
     let mut kf = PosKf::with_params([0.0, 0.0, -sc.start_alt], &p.poskf);
+    let mq = mekf.quaternion();
+    let mut q_gyro = nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(mq[0], mq[1], mq[2], mq[3]));
     kf.set_range_live_s(p.range.live_s);
     let mut gps_accel = GpsAccelEstimator::new(p.gps_accel_tau_s);
     let mut pending_fix = None;
@@ -751,6 +775,10 @@ pub fn run_traced(
         }
 
         let bias = mekf.bias();
+        if p.latency_gyro_pull_tau_s > 0.0 {
+            let w = nalgebra::Vector3::new(g_est[0] - bias[0], g_est[1] - bias[1], g_est[2] - bias[2]);
+            q_gyro = q_gyro * nalgebra::UnitQuaternion::from_scaled_axis(w * dt);
+        }
         let gyro_corr = [
             gyro[0] - sc.est_gyro_sign[0] * bias[0] * RAD2DEG,
             gyro[1] - sc.est_gyro_sign[1] * bias[1] * RAD2DEG,
@@ -762,11 +790,25 @@ pub fn run_traced(
             gps_accel.tick(dt_outer);
             let q = mekf.quaternion();
             let sf_w = quat_rotate(q, a_kf);
-            if p.latency_truth_input {
-                latency.push_accel(sim.last_accel_world);
+            let mut a_lat = if p.latency_truth_input {
+                sim.last_accel_world
+            } else if p.latency_raw_body_z {
+                [sf_w[0], sf_w[1], a_kf[2] + G_MPS2]
             } else {
-                latency.push_accel([sf_w[0], sf_w[1], sf_w[2] + G_MPS2]);
+                [sf_w[0], sf_w[1], sf_w[2] + G_MPS2]
+            };
+            if p.latency_gyro_pull_tau_s > 0.0 {
+                let mq = mekf.quaternion();
+                let qm = nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(mq[0], mq[1], mq[2], mq[3]));
+                q_gyro = q_gyro.slerp(&qm, (dt_outer / p.latency_gyro_pull_tau_s).min(1.0));
+                let h = q_gyro * nalgebra::Vector3::new(a_kf[0], a_kf[1], a_kf[2]);
+                a_lat[0] = h.x;
+                a_lat[1] = h.y;
             }
+            if p.latency_alt_baseline_s > 0.0 {
+                a_lat[2] = alt_rate.push_accel(a_lat[2]);
+            }
+            latency.push_accel(a_lat);
             let a_w = if kf_coast { [0.0; 3] } else { [sf_w[0], sf_w[1], sf_w[2] + G_MPS2] };
             if kf_coast {
                 kf.predict_with_sigma(a_w, dt_outer, p.poskf.coast_sigma_a);
@@ -804,7 +846,20 @@ pub fn run_traced(
                 } else {
                     mirror.hold();
                 }
-                latency.on_fix([fvn, fve, fix.velocity_ned[2]], t - last_fix_t);
+                // Receiver epoch interval: the fix period times the number
+                // of periods since the last delivered fix (arrival is
+                // quantised to the estimator tick).
+                let epoch_dt = (libm::roundf((t - last_fix_t) / 0.1) * 0.1).max(0.1);
+                let vd = if p.latency_alt_baseline_s > 0.0 {
+                    alt_rate.on_fix(fix.altitude_nmea_m, epoch_dt)
+                } else {
+                    Some(fix.velocity_ned[2])
+                };
+                if let Some(vd) = vd {
+                    let since = lat_last_t.map_or(epoch_dt, |t0| (libm::roundf((t - t0) / 0.1) * 0.1).max(0.1));
+                    latency.on_fix([fvn, fve, vd], since);
+                    lat_last_t = Some(t);
+                }
                 out.latency_raw = latency.raw();
                 if out.latency_confident_t.is_none() {
                     if let Some(l) = latency.latency_s() {
