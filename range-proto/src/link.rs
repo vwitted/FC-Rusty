@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn foreign_protocols_never_decode() {
         // PTGC-12X and TFmini Plus frames on the same wire must not produce
-        // link measurements (the FC auto-detects what is attached).
+        // link measurements, so a receiver can tell which peer is attached.
         let mut bytes = crate::ptgc12x::encode_simple(crate::ptgc12x::cmd::CONTINUOUS).to_vec();
         bytes.extend_from_slice(&[0x59, 0x59, 0xC8, 0x00, 0xE8, 0x03, 0xC8, 0x08, 0x00]);
         let mut d = Decoder::new();

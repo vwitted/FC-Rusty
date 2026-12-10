@@ -25,19 +25,23 @@ embassy-executor = { version = "0.9", features = [
     "executor-thread",
     "defmt",
 ] }
+# The time driver (tim5) and tick rate (8 kHz) MUST match the FC's
+# (root Cargo.toml) while both share this workspace: a whole-workspace
+# build (`cargo check --workspace`, which IDEs run) unifies features, and
+# two time drivers or two tick rates fail to compile (TICK_HZ defined
+# twice; verified). 125 us resolution is ample for millisecond ages.
+#
 # No "memory-x": the repo-root memory.x is used (see build.rs).
 embassy-stm32 = { version = "0.4", features = [
     "stm32h743vi",
-    "time-driver-tim2",
+    "time-driver-tim5",
     "exti",
     "defmt",
 ] }
-# 1 MHz tick: no flash erase or long critical sections on this board, so
-# the 16-bit time driver's masked-interrupt limit (65 ms) is not a concern.
 embassy-time = { version = "0.5", features = [
     "defmt",
     "defmt-timestamp-uptime",
-    "tick-hz-1_000_000",
+    "tick-hz-8_000",
 ] }
 embassy-sync = { version = "0.7", features = ["defmt"] }
 embedded-io-async = "0.6"
