@@ -194,6 +194,13 @@ fn apply_param(p: &mut EstParams, k: &str, v: &Val) -> bool {
         "est.thrust_aid_always_sigma" => p.thrust_aid_always_sigma = x(),
         "est.accel_mirror_check" => p.accel_mirror_check = v.boolean(k),
         "est.mirror_kf_zero_xy" => p.mirror_kf_zero_xy = v.boolean(k),
+        "est.latency_truth_input" => p.latency_truth_input = v.boolean(k),
+        "latency.axes" => {
+            let x = v.vec3(k);
+            p.latency.axes = [x[0] != 0.0, x[1] != 0.0, x[2] != 0.0];
+        }
+        "latency.span_s" => p.latency.span_s = x(),
+        "latency.window_tau_s" => p.latency.window_tau_s = x(),
         "mirror.hp_tau_s" => p.mirror.hp_tau_s = x(),
         "mirror.window_tau_s" => p.mirror.window_tau_s = x(),
         "mirror.warmup_fixes" => p.mirror.warmup_fixes = x() as u32,
@@ -442,6 +449,10 @@ fn run_scenario(s: &Scenario, detail: bool) -> Score {
             eprintln!(
                 "{:<22} seed {seed}: accel_mirror evaluated={} z_min={:.2} z_max={:.2} fault_t={:?}",
                 s.name, r.mirror_evaluated, r.mirror_stat_min, r.mirror_stat_max, r.mirror_fault_t,
+            );
+            eprintln!(
+                "{:<22} seed {seed}: gps_latency raw={:?} confident_t={:?} at_confident={:.3}s",
+                s.name, r.latency_raw, r.latency_confident_t, r.latency_at_confident_s,
             );
             if s.sc.range.enabled() {
                 let hagl_rms = (r.hagl_sq / r.hagl_samples.max(1) as f64).sqrt();

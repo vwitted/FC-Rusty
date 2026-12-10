@@ -45,6 +45,7 @@ use crate::attitude_mekf::{
     ACCEL_DECIMATION, G_MPS2,
 };
 use crate::accel_mirror::{AccelMirrorMonitor, MirrorParams};
+use crate::gps_latency::{GpsLatencyEstimator, LatencyParams};
 use crate::control::altitude::AltitudeController;
 use crate::control::mixer::{ControlDemand, Mixer, QUAD_X};
 use crate::control::mpc::{AttitudeMpc, MpcModel};
@@ -137,6 +138,10 @@ pub struct EstParams {
     /// Once mirrored, predict the PosKF with body x/y specific force zeroed
     /// (thrust only) instead of the mirrored reading.
     pub mirror_kf_zero_xy: bool,
+    /// Diagnostic: rotate the latency estimator's acceleration with the
+    /// TRUE attitude and true specific force (isolates estimator error).
+    pub latency_truth_input: bool,
+    pub latency: LatencyParams,
 }
 
 impl EstParams {
@@ -166,6 +171,8 @@ impl EstParams {
             accel_mirror_check: false,
             mirror: MirrorParams::DEFAULT,
             mirror_kf_zero_xy: false,
+            latency_truth_input: false,
+            latency: LatencyParams::DEFAULT,
         }
     }
 }
@@ -358,6 +365,11 @@ pub struct EstRun {
     pub mirror_stat_min: f32,
     pub mirror_stat_max: f32,
     pub mirror_fault_t: Option<f32>,
+    /// gps_latency: last raw (estimate, standard error), s; the time it
+    /// first became confident, and its estimate then.
+    pub latency_raw: Option<(f32, f32)>,
+    pub latency_confident_t: Option<f32>,
+    pub latency_at_confident_s: f32,
 }
 
 /// Chi-square 95 % quantiles for 1, 2, 3 and 6 degrees of freedom.
@@ -481,6 +493,7 @@ pub fn run_traced(
         sim.set_attitude_deg(0.0, 0.0, sc.start_yaw_deg);
     }
     let mut mirror = AccelMirrorMonitor::new(p.mirror);
+    let mut latency = GpsLatencyEstimator::new(p.latency);
     let mut deg = Degrader::new(sc.deg, seed);
     let mut gps = GpsSim::with_velocity_noise(
         10.0,
@@ -749,6 +762,11 @@ pub fn run_traced(
             gps_accel.tick(dt_outer);
             let q = mekf.quaternion();
             let sf_w = quat_rotate(q, a_kf);
+            if p.latency_truth_input {
+                latency.push_accel(sim.last_accel_world);
+            } else {
+                latency.push_accel([sf_w[0], sf_w[1], sf_w[2] + G_MPS2]);
+            }
             let a_w = if kf_coast { [0.0; 3] } else { [sf_w[0], sf_w[1], sf_w[2] + G_MPS2] };
             if kf_coast {
                 kf.predict_with_sigma(a_w, dt_outer, p.poskf.coast_sigma_a);
@@ -785,6 +803,14 @@ pub fn run_traced(
                     }
                 } else {
                     mirror.hold();
+                }
+                latency.on_fix([fvn, fve, fix.velocity_ned[2]], t - last_fix_t);
+                out.latency_raw = latency.raw();
+                if out.latency_confident_t.is_none() {
+                    if let Some(l) = latency.latency_s() {
+                        out.latency_confident_t = Some(t);
+                        out.latency_at_confident_s = l;
+                    }
                 }
                 gps_accel.update(vn, ve, t - last_fix_t);
                 last_fix_t = t;

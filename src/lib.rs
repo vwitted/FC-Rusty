@@ -78,6 +78,7 @@ pub mod gps_accel;
 
 pub mod attitude_mekf;
 pub mod accel_mirror;
+pub mod gps_latency;
 
 pub mod imu_filter;
 
