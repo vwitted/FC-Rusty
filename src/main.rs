@@ -1170,8 +1170,13 @@ async fn persist_task(
                     save(&mut flash, &stored, "CAL");
                 }
                 Either::Second(ms) => {
-                    stored.gps_latency_ms = Some(ms);
-                    save(&mut flash, &stored, "GPS latency");
+                    // The erase masks interrupts: never while armed.
+                    if ARMED_FLAG.load(core::sync::atomic::Ordering::Relaxed) {
+                        defmt::warn!("persist: GPS latency save skipped (armed)");
+                    } else {
+                        stored.gps_latency_ms = Some(ms);
+                        save(&mut flash, &stored, "GPS latency");
+                    }
                 }
             }
         }
@@ -1184,8 +1189,13 @@ async fn persist_task(
                     save(&mut flash, &stored, "CAL");
                 }
                 Either3::Second(ms) => {
-                    stored.gps_latency_ms = Some(ms);
-                    save(&mut flash, &stored, "GPS latency");
+                    // The erase masks interrupts: never while armed.
+                    if ARMED_FLAG.load(core::sync::atomic::Ordering::Relaxed) {
+                        defmt::warn!("persist: GPS latency save skipped (armed)");
+                    } else {
+                        stored.gps_latency_ms = Some(ms);
+                        save(&mut flash, &stored, "GPS latency");
+                    }
                 }
                 Either3::Third(sample) => {
                     if let Err(e) = bb.append(&mut flash, &sample) {
@@ -2437,12 +2447,29 @@ async fn pos_kf_task() {
     let mut accel_mirror = accel_mirror::AccelMirrorMonitor::new(accel_mirror::MirrorParams::DEFAULT);
     // GPS latency for the delay-matched compensation in mekf_task:
     // vertical channel (raw body-z specific force against the receiver's
-    // altitude), fed only while armed, where the body z axis is near
-    // vertical and the aircraft climbs and descends. Starts from the
-    // latency stored by a previous flight; a newly learned one is stored
-    // on disarm when it differs by at least LATENCY_SAVE_MIN_MS.
-    const LATENCY_SAVE_MIN_MS: u32 = 5;
+    // altitude). Altitudes are fed only while armed and under
+    // LATENCY_MAX_TILT_DEG, where body z is close to vertical: in a tilt of
+    // theta the body-z channel reads the vertical acceleration plus
+    // (T/m)(cos theta - 1), about -1.5 m/s² at 30 deg. Starts from the
+    // latency stored by a previous flight.
+    //
+    // Storing: a flash sector erase runs with all interrupts masked for
+    // its duration (embassy-stm32 critical section), stalling the 8 kHz
+    // chain. So a learned latency that differs from the stored one by at
+    // least LATENCY_SAVE_MIN_MS (above the estimate's 10 ms confidence
+    // bound, so noise does not rewrite flash every flight) is saved only
+    // after the aircraft has been disarmed and still (gyro and accel
+    // within the bounds below) for LATENCY_SAVE_STILL_S, never on the
+    // disarm itself, which may be a failsafe.
+    const LATENCY_MAX_TILT_DEG: f32 = 25.0;
+    const LATENCY_SAVE_MIN_MS: u32 = 15;
+    const LATENCY_SAVE_STILL_S: f32 = 10.0;
+    const STILL_GYRO_DPS: f32 = 5.0;
+    const STILL_ACCEL_G: f32 = 0.1;
+    let cos_max_tilt = libm::cosf(LATENCY_MAX_TILT_DEG.to_radians());
     let mut stored_latency_ms = STORED_GPS_LATENCY_MS.load(core::sync::atomic::Ordering::Relaxed);
+    let mut latency_save_pending: Option<u32> = None;
+    let mut still_disarmed_s: f32 = 0.0;
     let mut latency = gps_latency::LatencyTracker::new(
         (stored_latency_ms != u32::MAX).then(|| stored_latency_ms as f32 * 1e-3),
     );
@@ -2521,7 +2548,11 @@ async fn pos_kf_task() {
 
             let good_fix = gps.fix_quality_ok(MIN_SATS, HDOP_THRESH);
             gps_fix_now = good_fix;
-            if armed_now && good_fix {
+            let near_level = last_imu.is_some_and(|imu| {
+                let [_, qx, qy, _] = imu.quaternion;
+                1.0 - 2.0 * (qx * qx + qy * qy) >= cos_max_tilt
+            });
+            if armed_now && good_fix && near_level {
                 if let Some(e) = gps.alt_epoch_ms {
                     latency.on_altitude(gps.altitude_m, e, gps.epoch_wrap_ms);
                 }
@@ -2697,12 +2728,24 @@ async fn pos_kf_task() {
             if let Some(l) = latency.learned_s() {
                 let ms = (libm::roundf(l * 1000.0) as u32).min(u16::MAX as u32 - 1);
                 if stored_latency_ms == u32::MAX || ms.abs_diff(stored_latency_ms) >= LATENCY_SAVE_MIN_MS {
-                    stored_latency_ms = ms;
-                    LATENCY_SAVE.signal(ms as u16);
+                    latency_save_pending = Some(ms);
                 }
             }
         }
         was_armed = armed_now;
+        let still = last_imu.is_some_and(|imu| {
+            let g = imu.gyro;
+            let a = imu.accel;
+            let a_g = libm::sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]) / G_MPS2;
+            libm::sqrtf(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]) < STILL_GYRO_DPS
+                && (a_g - 1.0).abs() < STILL_ACCEL_G
+        });
+        still_disarmed_s = if !armed_now && still { still_disarmed_s + DT } else { 0.0 };
+        if let (Some(ms), true) = (latency_save_pending, still_disarmed_s >= LATENCY_SAVE_STILL_S) {
+            latency_save_pending = None;
+            stored_latency_ms = ms;
+            LATENCY_SAVE.signal(ms as u16);
+        }
 
         // ---- Baro update (sensor-driven; None on non-25-Hz ticks) ----
         // The first sample seeds a *provisional* p_ref so pre-arm

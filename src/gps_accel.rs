@@ -89,10 +89,14 @@ pub fn compensate_specific_force_g(
 /// Update windows held by `DelayedCompensation` (10 ms each: 1.28 s).
 pub const COMP_HISTORY: usize = 128;
 
-/// Fixed part of the compensation delay, update windows (10 ms each): the
-/// lag of the GPS acceleration's own estimate (GpsAccelEstimator, tau
-/// 0.35 s, plus half a fix interval of differencing). The GPS transport
-/// latency is added to it. Sim-eval (sim/ITERATIONS.md, iteration 26):
+/// Fixed part of the compensation delay, update windows (10 ms each),
+/// for the lag of the GPS acceleration's own estimate (GpsAccelEstimator:
+/// a first-order filter, tau 0.35 s, after differencing over one fix
+/// interval). The value is not that lag (~0.4 s) but the choice of a
+/// sim-eval sweep of 15, 20 and 30 windows: 30 gives the lowest tilt error
+/// in manoeuvring scenarios, 15-20 the lowest in hover and with the fault
+/// scenarios least regressed. The GPS transport latency is added to it.
+/// Sim-eval (sim/ITERATIONS.md, iterations 26-27):
 /// tilt RMSE airmode 1.63 -> 0.91 deg, gps_dropout_10s 2.46 -> 1.32,
 /// nominal_hover 0.58 -> 0.52; accel_sign_x/y +2-3 % and held-out
 /// gyro_sign_z divergences 6 -> 8 of 8, accepted as an exception by the

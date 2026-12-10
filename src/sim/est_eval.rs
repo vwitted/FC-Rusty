@@ -909,7 +909,11 @@ pub fn run_traced(
                         out.latency_at_confident_s = l;
                     }
                 }
-                tracker.on_altitude(fix.altitude_nmea_m, fix.epoch_ms, crate::drivers::nmea::NMEA_EPOCH_WRAP_MS);
+                // As main.rs: altitudes only under 25 deg of estimated tilt.
+                let mq = mekf.quaternion();
+                if 1.0 - 2.0 * (mq[1] * mq[1] + mq[2] * mq[2]) >= libm::cosf(25.0f32.to_radians()) {
+                    tracker.on_altitude(fix.altitude_nmea_m, fix.epoch_ms, crate::drivers::nmea::NMEA_EPOCH_WRAP_MS);
+                }
                 tracker.on_velocity(fix.epoch_ms);
                 if out.tracker_learned_t.is_none() && tracker.learned_s().is_some() {
                     out.tracker_learned_t = Some(t);

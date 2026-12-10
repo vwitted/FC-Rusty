@@ -48,6 +48,12 @@ Exam (seeds 1–4), original baseline → final. Against the original baseline, 
 from iteration 23: `accel_sign_x` and `accel_sign_y` tilt RMSE. The re-blessed `sim/baseline.json` now
 equals these final values.
 
+The table predates iteration 27 (2026-12-10, delay-matched GPS compensation with an in-flight
+latency estimate), which was adopted against the acceptance rule on the user's decision. Since then
+`sim/latest.json` differs from these values and from `sim/baseline.json`: tilt RMSE airmode 1.63 →
+0.91, gps_dropout_10s 2.46 → 1.32, nominal_hover 0.58 → 0.52; regressed accel_sign_x 6.10 → 6.24,
+accel_sign_y 6.12 → 6.29, gyro_sign_z 16.8 → 20.8. See `sim/ITERATIONS.md`, rows 26–27.
+
 | Scenario | tilt RMSE (deg) | alt RMSE (m) | max overshoot | diverged (of 4) | pass |
 |---|---|---|---|---|---|
 | accel_saturation | 15.61 → 0.86 | 4.32 → 0.32 | 0.000 → 0.000 | 2 → 0 | no → yes |
