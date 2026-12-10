@@ -116,6 +116,8 @@ pub struct GpsData {
     pub pdop: f32,
 
     // ---- Time ----
+    /// GPS time of week of the navigation epoch, ms (NAV-PVT iTOW).
+    pub itow_ms: u32,
     pub hour: u8,
     pub minute: u8,
     pub second: u8,
@@ -145,6 +147,7 @@ impl GpsData {
             satellites: 0,
             fix_ok: false,
             pdop: 99.0,
+            itow_ms: 0,
             hour: 0,
             minute: 0,
             second: 0,
@@ -290,7 +293,8 @@ impl UbxParser {
     /// section UBX-NAV-PVT.
     fn decode_nav_pvt(&mut self) {
         let p = &self.buf[4..4 + self.payload_len as usize];
-        // Time (offsets 8-10)
+        // iTOW (offset 0), then UTC time (offsets 8-10)
+        self.data.itow_ms = u32_le(p, 0);
         self.data.hour = p[8];
         self.data.minute = p[9];
         self.data.second = p[10];

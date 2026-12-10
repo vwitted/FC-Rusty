@@ -27,6 +27,9 @@
 use super::nmea;
 use super::ubx;
 
+/// NAV-PVT iTOW is GPS time of week.
+pub const UBX_ITOW_WRAP_MS: u32 = 604_800_000;
+
 /// Convert a decoded NAV-PVT into the NMEA-shaped record the fusion
 /// path consumes.
 pub fn ubx_to_nmea(u: &ubx::GpsData) -> nmea::GpsData {
@@ -100,6 +103,9 @@ pub fn ubx_to_nmea(u: &ubx::GpsData) -> nmea::GpsData {
     g.hour = u.hour;
     g.minute = u.minute;
     g.second = u.second;
+    // iTOW, not the UTC fields: it carries the epoch to the millisecond.
+    g.epoch_ms = Some(u.itow_ms);
+    g.epoch_wrap_ms = UBX_ITOW_WRAP_MS;
 
     // Claim every sentence: one NAV-PVT carries what GGA, RMC, VTG and
     // GSA carry between them, and `updated` is how the consumer knows a
@@ -163,6 +169,15 @@ mod tests {
         let ve = g.ground_speed_ms * crs.sin();
         assert!((vn - 3.0).abs() < 1e-3, "vn={vn}");
         assert!((ve + 4.0).abs() < 1e-3, "ve={ve}");
+    }
+
+    #[test]
+    fn itow_becomes_the_measurement_epoch() {
+        let mut u = fix3d();
+        u.itow_ms = 345_600_100;
+        let g = ubx_to_nmea(&u);
+        assert_eq!(g.epoch_ms, Some(345_600_100));
+        assert_eq!(g.epoch_wrap_ms, UBX_ITOW_WRAP_MS);
     }
 
     #[test]

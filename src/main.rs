@@ -2360,6 +2360,7 @@ async fn pos_kf_task() {
     let mut last_fused_lon: f64 = f64::NAN;
     let mut last_fused_speed: f32 = f32::NAN;
     let mut last_fused_course: f32 = f32::NAN;
+    let mut last_fused_epoch: Option<u32> = None;
     let mut gps_accel = gps_accel::GpsAccelEstimator::default();
     let mut last_vel_fix_at = Instant::now();
     // Whether GPS is current, for mode selection (control::modes). Fed by
@@ -2373,7 +2374,6 @@ async fn pos_kf_task() {
     // cannot separate a fault from turbulence reliably (sim-eval gusts),
     // so it never removes the accelerometer from the estimate.
     let mut accel_mirror = accel_mirror::AccelMirrorMonitor::new(accel_mirror::MirrorParams::DEFAULT);
-    let mut last_mirror_fix_at = Instant::now();
 
     let mut ticker = Ticker::every(Duration::from_millis(PERIOD_MS));
     let mut last_report = Instant::now();
@@ -2519,7 +2519,11 @@ async fn pos_kf_task() {
             // ~0.3 m/s the receiver's course report is noise — clamp
             // to (0, 0), which still actively damps drift while
             // stationary but only once per fresh sample.
-            let vel_fresh = gps.ground_speed_ms != last_fused_speed
+            // A new measurement epoch is a new sample even when speed and
+            // course repeat exactly (hovering); a changed value counts too,
+            // for a receiver whose time field does not resolve its rate.
+            let vel_fresh = (gps.epoch_ms.is_some() && gps.epoch_ms != last_fused_epoch)
+                || gps.ground_speed_ms != last_fused_speed
                 || gps.course_deg != last_fused_course;
             // Velocity has its own gate, on the receiver's own sAcc.
             //
@@ -2547,10 +2551,17 @@ async fn pos_kf_task() {
                 );
                 kf.update_gps_velocity_scaled(vn, ve, sigma_v);
                 // Differentiate the same velocity for the attitude
-                // estimator. dt is measured, not assumed: NMEA fixes are
-                // nominally 10 Hz but arrive when they arrive.
+                // estimator. dt is the interval between the receiver's
+                // measurement epochs, which carries none of the UART and
+                // parsing jitter of arrival times; arrival time is the
+                // fallback when the fix has no usable epoch.
                 let now_vel = Instant::now();
-                let dt_vel = (now_vel - last_vel_fix_at).as_micros() as f32 * 1e-6;
+                let dt_arrival = (now_vel - last_vel_fix_at).as_micros() as f32 * 1e-6;
+                let dt_vel = match (last_fused_epoch, gps.epoch_ms) {
+                    (Some(p), Some(c)) => drivers::nmea::epoch_delta_s(p, c, gps.epoch_wrap_ms)
+                        .unwrap_or(dt_arrival),
+                    _ => dt_arrival,
+                };
                 gps_accel.update(vn, ve, dt_vel);
                 last_vel_fix_at = now_vel;
                 // accel_mirror takes the velocity before the deadband.
@@ -2567,8 +2578,7 @@ async fn pos_kf_task() {
                             gps.ground_speed_ms * libm::cosf(crs),
                             gps.ground_speed_ms * libm::sinf(crs),
                         ];
-                        let dt_m = (now_vel - last_mirror_fix_at).as_micros() as f32 * 1e-6;
-                        if accel_mirror.on_fix(v_ne, yaw, tilt_deg, dt_m) {
+                        if accel_mirror.on_fix(v_ne, yaw, tilt_deg, dt_vel) {
                             let z = accel_mirror.last_statistic().unwrap_or([0.0; 2]);
                             defmt::warn!(
                                 "accel: horizontal specific force responds to velocity with the wrong sign (z x={=f32} y={=f32}) -- possible inverted x/y accel axis (check IMU orientation); estimator unchanged",
@@ -2578,10 +2588,10 @@ async fn pos_kf_task() {
                     }
                     _ => accel_mirror.hold(),
                 }
-                last_mirror_fix_at = now_vel;
                 gps_vel_fuses_sec = gps_vel_fuses_sec.wrapping_add(1);
                 last_fused_speed = gps.ground_speed_ms;
                 last_fused_course = gps.course_deg;
+                last_fused_epoch = gps.epoch_ms;
             }
         }
 

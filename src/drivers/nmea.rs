@@ -131,11 +131,36 @@ pub struct GpsData {
     /// UTC time: seconds (0-59)
     pub second: u8,
 
+    /// Measurement epoch of the solution on the receiver's clock, ms:
+    /// RMC UTC time of day (wraps at `epoch_wrap_ms` = 86_400_000) or
+    /// NAV-PVT iTOW (GPS time of week, 604_800_000). Only differences are
+    /// meaningful: the FC's clock has no relation to it, so it gives the
+    /// interval between measurements, not their latency. None when the
+    /// receiver sent no time.
+    pub epoch_ms: Option<u32>,
+    pub epoch_wrap_ms: u32,
+
     /// RMC fix valid flag ('A' = active/valid, 'V' = void)
     pub rmc_valid: bool,
 
     /// Bitfield of which sentences have been received
     pub updated: u8,
+}
+
+/// RMC time is time of day.
+pub const NMEA_EPOCH_WRAP_MS: u32 = 86_400_000;
+/// Longest interval `epoch_delta_s` accepts; beyond it the receiver has
+/// been silent and the delta says nothing about the current rate.
+pub const MAX_EPOCH_DELTA_MS: u32 = 2_000;
+
+/// Interval between two measurement epochs, s, across one wrap. None for
+/// a repeated epoch or a gap over `MAX_EPOCH_DELTA_MS`.
+pub fn epoch_delta_s(prev_ms: u32, cur_ms: u32, wrap_ms: u32) -> Option<f32> {
+    if wrap_ms == 0 || prev_ms >= wrap_ms || cur_ms >= wrap_ms {
+        return None;
+    }
+    let d = (cur_ms + wrap_ms - prev_ms) % wrap_ms;
+    (d > 0 && d <= MAX_EPOCH_DELTA_MS).then(|| d as f32 * 1e-3)
 }
 
 pub const UPDATED_GGA: u8 = 1 << 0;
@@ -166,6 +191,8 @@ impl GpsData {
             hour: 0,
             minute: 0,
             second: 0,
+            epoch_ms: None,
+            epoch_wrap_ms: NMEA_EPOCH_WRAP_MS,
             rmc_valid: false,
             updated: 0,
         }
@@ -637,11 +664,29 @@ fn parse_nmea_coord(field: &[u8]) -> Option<f64> {
 }
 
 /// Parse UTC time from "hhmmss.ss" field.
+/// The fraction (up to milliseconds) sets `epoch_ms`: at 10 Hz every fix
+/// in a second shares the whole-second fields.
 fn parse_time(field: &[u8], data: &mut GpsData) {
-    if field.len() >= 6 {
+    if field.len() >= 6 && field[..6].iter().all(|b| b.is_ascii_digit()) {
         data.hour = parse_u8(&field[0..2]);
         data.minute = parse_u8(&field[2..4]);
         data.second = parse_u8(&field[4..6]);
+        let mut frac_ms: u32 = 0;
+        if field.len() > 7 && field[6] == b'.' {
+            let mut scale = 100;
+            for &b in field[7..].iter().take(3) {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                frac_ms += (b - b'0') as u32 * scale;
+                scale /= 10;
+            }
+        }
+        let s = (data.hour as u32 * 60 + data.minute as u32) * 60 + data.second as u32;
+        data.epoch_ms = Some(s * 1000 + frac_ms);
+        data.epoch_wrap_ms = NMEA_EPOCH_WRAP_MS;
+    } else {
+        data.epoch_ms = None;
     }
 }
 
@@ -758,6 +803,7 @@ mod tests {
         assert_eq!(parser.data.hour, 12);
         assert_eq!(parser.data.minute, 35);
         assert_eq!(parser.data.second, 19);
+        assert_eq!(parser.data.epoch_ms, Some((12 * 3600 + 35 * 60 + 19) * 1000));
 
         // Speed: 22.4 knots = 11.52 m/s
         assert!((parser.data.ground_speed_ms - 11.52).abs() < 0.1);
@@ -769,6 +815,25 @@ mod tests {
         assert!((parser.data.longitude - 11.51667).abs() < 0.001);
 
         assert!(parser.data.updated & UPDATED_RMC != 0);
+    }
+
+    #[test]
+    fn rmc_fraction_sets_the_epoch_to_the_millisecond() {
+        let mut d = GpsData::new();
+        parse_time(b"235959.25", &mut d);
+        assert_eq!(d.epoch_ms, Some(86_399_250));
+        parse_time(b"000000.1", &mut d);
+        assert_eq!(d.epoch_ms, Some(100));
+        parse_time(b"", &mut d);
+        assert_eq!(d.epoch_ms, None);
+    }
+
+    #[test]
+    fn epoch_delta_handles_the_wrap_and_rejects_repeats_and_gaps() {
+        assert_eq!(epoch_delta_s(1_000, 1_100, NMEA_EPOCH_WRAP_MS), Some(0.1));
+        assert_eq!(epoch_delta_s(86_399_950, 50, NMEA_EPOCH_WRAP_MS), Some(0.1));
+        assert_eq!(epoch_delta_s(1_000, 1_000, NMEA_EPOCH_WRAP_MS), None);
+        assert_eq!(epoch_delta_s(1_000, 5_000, NMEA_EPOCH_WRAP_MS), None);
     }
 
     #[test]
