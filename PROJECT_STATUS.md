@@ -182,12 +182,14 @@ d`).
    signal. Full record: sim/REPORT.md, sim/ITERATIONS.md.
    Mirrored x/y accel axis (2026-12-10, iteration 25): `accel_mirror` in
    pos_kf_task fits body x/y specific force against GPS velocity; drag
-   gives the response a fixed sign, so a wrong sign held for 2 s declares
-   the fault (defmt warning, latched until reboot) and mekf_task drops the
-   accel from the attitude update while armed. Runs only armed, with a
-   magnetometer-anchored heading, under 20 deg tilt. Sim: detected on
-   24/24 seeds, no healthy trips; tilt RMS 6.1 -> 4.8 deg. Not run on
-   hardware or in Renode.
+   gives the response a fixed sign, so a wrong sign held for 2 s logs a
+   defmt warning. Warning only: in sim turbulence it false-trips and
+   cannot detect, so the estimator never acts on it. Runs only armed,
+   with a magnetometer-anchored heading, under 20 deg tilt. Sim (steady
+   wind): warns on 18/24 faulted seeds, no healthy trips incl. gusts.
+   Not run on hardware or in Renode. Sim now also models turbulence and
+   gusts and GPS latency (scenarios `gusts`, `gps_latency`); 0.2 s of
+   uncompensated GPS latency roughly doubles tilt RMS.
 
 5. **Interrupt-executor split (2026-11-18). Compiled; not bench-tested.**
    The IMU read, `mekf_task` and `control_loop` run on an

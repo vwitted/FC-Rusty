@@ -199,6 +199,7 @@ fn apply_param(p: &mut EstParams, k: &str, v: &Val) -> bool {
         "mirror.warmup_fixes" => p.mirror.warmup_fixes = x() as u32,
         "mirror.z_trip" => p.mirror.z_trip = x(),
         "mirror.persist_fixes" => p.mirror.persist_fixes = x() as u32,
+        "mirror.min_r2" => p.mirror.min_r2 = x(),
         _ => return false,
     }
     true
@@ -328,6 +329,19 @@ fn load_scenario(path: &str, overrides: &BTreeMap<String, Val>) -> Scenario {
             "track_start_s" => sc.track_start_s = v.num(k),
             "start_yaw_deg" => sc.start_yaw_deg = v.num(k),
             "control_on_truth" => sc.control_on_truth = v.boolean(k),
+            "gps_latency_s" => sc.gps_latency_s = v.num(k),
+            "wind.turb_sigma" => sc.wind.turb_sigma = v.vec3(k),
+            "wind.turb_tau_s" => sc.wind.turb_tau_s = v.num(k),
+            "wind.gusts" => {
+                let r = v.rows(k, 5);
+                if r.len() > fc_rusty::sim::sensors::MAX_GUSTS {
+                    die("wind.gusts: too many");
+                }
+                for (i, row) in r.iter().enumerate() {
+                    sc.wind.gusts[i] = (row[0], row[1], [row[2], row[3], row[4]]);
+                }
+                sc.wind.n_gusts = r.len();
+            }
             // The controller is part of the exam, not a tunable here.
             "ctrl.rate_kp" => s.tun.rate.kp = v.num(k),
             "ctrl.rate_ki" => s.tun.rate.ki = v.num(k),

@@ -35,10 +35,10 @@
 // runs. Both axes inverted is a 180° rotation in the plane and is not
 // distinguishable from a heading error by this method.
 //
-// Not modelled in the sim and therefore unmeasured: gusts (a gust's drag
-// leads the velocity it causes and can correlate positively), GPS
-// velocity latency, and linear rotor drag (larger on real airframes than
-// the sim's quadratic body drag, which helps detection).
+// The firmware uses it as a warning only: in turbulence it can neither
+// detect the fault nor reliably stay quiet (sim-eval `gusts`), so it never
+// changes the estimate. Not modelled in the sim: linear rotor drag (larger
+// on real airframes than the sim's quadratic body drag).
 
 #[derive(Debug, Clone, Copy)]
 pub struct MirrorParams {
@@ -67,6 +67,13 @@ pub struct MirrorParams {
     /// off by about 2·drag/g, a few degrees, so the gate does not block
     /// detection in ordinary flight.
     pub max_tilt_deg: f32,
+    /// Evaluate an axis only when the fit explains at least this fraction
+    /// of its specific-force variance (R²). 0 = off. In turbulence the
+    /// wind, not the aircraft's own motion, dominates the drag, and a
+    /// gust's drag leads the velocity it causes, which reads as an
+    /// inversion. sim-eval, 12 seeds: gusts healthy false trips 2 -> 0
+    /// (0.6), steady-wind detection 24 -> 18 of 24.
+    pub min_r2: f32,
 }
 
 impl MirrorParams {
@@ -78,6 +85,7 @@ impl MirrorParams {
         persist_fixes: 20,
         max_fix_gap_s: 0.5,
         max_tilt_deg: 20.0,
+        min_r2: 0.6,
     };
 }
 
@@ -226,6 +234,10 @@ impl AccelMirrorMonitor {
                 return None;
             }
             z[i] = a[i][i] / libm::sqrtf(var);
+            let tot = self.sff[i][i] / self.w;
+            if self.p.min_r2 > 0.0 && !(tot > 0.0 && 1.0 - res / tot >= self.p.min_r2) {
+                z[i] = 0.0;
+            }
         }
         Some(z)
     }

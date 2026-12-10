@@ -88,7 +88,17 @@ pub struct GpsSim {
     sigma_vel_v: f32,
     time_accum: f32,
     rng: Rng,
+    /// Measurement-to-delivery delay, s. 0 delivers on the tick it is
+    /// measured, as before latency existed.
+    latency_s: f32,
+    now: f32,
+    /// Fixes measured but not yet delivered, oldest first: (due, fix).
+    queue: [(f32, GpsFix); GPS_QUEUE],
+    queued: usize,
 }
+
+/// Pending fixes held for latency: 16 covers 1.6 s at 10 Hz.
+const GPS_QUEUE: usize = 16;
 
 impl GpsSim {
     /// # Arguments
@@ -120,7 +130,18 @@ impl GpsSim {
             sigma_vel_v,
             time_accum: 0.0,
             rng: Rng::new(seed),
+            latency_s: 0.0,
+            now: 0.0,
+            queue: [(0.0, GpsFix { position_ned: [0.0; 3], velocity_ned: [0.0; 3] }); GPS_QUEUE],
+            queued: 0,
         }
+    }
+
+    /// Deliver each fix `latency_s` after it is measured (receiver
+    /// solution time plus transport). The fix carries the truth of its
+    /// measurement time.
+    pub fn set_latency(&mut self, latency_s: f32) {
+        self.latency_s = latency_s.max(0.0);
     }
 
     /// Advance `dt` seconds. If a new fix is due, return `Some([x, y, z])`
@@ -140,6 +161,26 @@ impl GpsSim {
         truth_ned: [f32; 3],
         truth_vel_ned: [f32; 3],
     ) -> Option<GpsFix> {
+        self.now += dt;
+        if let Some(fix) = self.measure(dt, truth_ned, truth_vel_ned) {
+            if self.latency_s <= 0.0 {
+                return Some(fix);
+            }
+            if self.queued < GPS_QUEUE {
+                self.queue[self.queued] = (self.now + self.latency_s, fix);
+                self.queued += 1;
+            }
+        }
+        if self.queued > 0 && self.now >= self.queue[0].0 {
+            let fix = self.queue[0].1;
+            self.queue.copy_within(1..self.queued, 0);
+            self.queued -= 1;
+            return Some(fix);
+        }
+        None
+    }
+
+    fn measure(&mut self, dt: f32, truth_ned: [f32; 3], truth_vel_ned: [f32; 3]) -> Option<GpsFix> {
         self.time_accum += dt;
         if self.time_accum < self.period {
             return None;
@@ -396,6 +437,79 @@ impl RangeSim {
     }
 }
 
+/// Time-varying wind added to the plant's steady wind: first-order
+/// Gauss-Markov turbulence per axis (a Dryden-like spectrum with a single
+/// time constant) plus discrete 1-cosine gusts. It reaches the aircraft
+/// only through drag, as the steady wind does, so the accelerometer sees
+/// it -- unlike harness.rs disturbances, which add momentum directly.
+#[derive(Debug, Clone, Copy)]
+pub struct WindParams {
+    /// Turbulence 1σ per NED axis, m/s.
+    pub turb_sigma: [f32; 3],
+    /// Turbulence correlation time, s.
+    pub turb_tau_s: f32,
+    /// Discrete gusts: (start s, duration s, peak NED m/s).
+    pub gusts: [(f32, f32, [f32; 3]); MAX_GUSTS],
+    pub n_gusts: usize,
+}
+
+pub const MAX_GUSTS: usize = 4;
+
+impl WindParams {
+    pub const OFF: Self = Self {
+        turb_sigma: [0.0; 3],
+        turb_tau_s: 2.0,
+        gusts: [(0.0, 0.0, [0.0; 3]); MAX_GUSTS],
+        n_gusts: 0,
+    };
+
+    pub fn enabled(&self) -> bool {
+        self.n_gusts > 0 || self.turb_sigma.iter().any(|&s| s > 0.0)
+    }
+}
+
+pub struct WindSim {
+    p: WindParams,
+    turb: [f32; 3],
+    rng: Rng,
+}
+
+impl WindSim {
+    /// Turbulence starts from its stationary distribution.
+    pub fn new(p: WindParams, seed: u64) -> Self {
+        let mut rng = Rng::new(seed);
+        let mut turb = [0.0; 3];
+        for i in 0..3 {
+            if p.turb_sigma[i] > 0.0 {
+                turb[i] = p.turb_sigma[i] * rng.normal();
+            }
+        }
+        Self { p, turb, rng }
+    }
+
+    /// Advance by `dt` to time `t` (s); the wind to add, NED m/s.
+    pub fn tick(&mut self, dt: f32, t: f32) -> [f32; 3] {
+        let tau = self.p.turb_tau_s.max(1e-3);
+        let k = libm::sqrtf(2.0 * dt / tau);
+        let mut w = [0.0f32; 3];
+        for i in 0..3 {
+            if self.p.turb_sigma[i] > 0.0 {
+                self.turb[i] += -self.turb[i] * dt / tau + self.p.turb_sigma[i] * k * self.rng.normal();
+            }
+            w[i] = self.turb[i];
+        }
+        for &(t0, dur, amp) in &self.p.gusts[..self.p.n_gusts] {
+            if dur > 0.0 && t >= t0 && t < t0 + dur {
+                let s = 0.5 * (1.0 - libm::cosf(2.0 * core::f32::consts::PI * (t - t0) / dur));
+                for i in 0..3 {
+                    w[i] += amp[i] * s;
+                }
+            }
+        }
+        w
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,6 +655,58 @@ mod tests {
         assert!((t.height_up(40.0, 10.0) - 2.0).abs() < 1e-6);
         assert!((t.height_up(60.0, 0.0) - 9.0).abs() < 1e-6);
         assert!(Terrain::FLAT.is_flat());
+    }
+
+    #[test]
+    fn gps_latency_delivers_the_earlier_truth_later() {
+        let mut g = GpsSim::with_velocity_noise(10.0, 0.0, 0.0, 0.0, 0.0, 1);
+        g.set_latency(0.25);
+        let dt = 0.01;
+        let mut got = None;
+        for k in 1..=40 {
+            let t = k as f32 * dt;
+            if let Some(f) = g.tick_full(dt, [t, 0.0, 0.0], [0.0; 3]) {
+                got = Some((t, f.position_ned[0]));
+                break;
+            }
+        }
+        let (t_rx, measured_at) = got.expect("a fix within 0.4 s");
+        assert!((t_rx - measured_at - 0.25).abs() < 0.015, "{t_rx} {measured_at}");
+    }
+
+    #[test]
+    fn zero_latency_is_unchanged() {
+        let mut a = GpsSim::new(10.0, 1.0, 1.0, 7);
+        let mut b = GpsSim::new(10.0, 1.0, 1.0, 7);
+        b.set_latency(0.0);
+        for _ in 0..1000 {
+            let (x, y) = (a.tick(0.001, [1.0, 2.0, 3.0]), b.tick(0.001, [1.0, 2.0, 3.0]));
+            assert_eq!(x.map(|v| v[0].to_bits()), y.map(|v| v[0].to_bits()));
+        }
+    }
+
+    #[test]
+    fn turbulence_has_the_requested_spread_and_gusts_peak_mid_way() {
+        let mut p = WindParams::OFF;
+        p.turb_sigma = [1.5, 0.0, 0.0];
+        p.turb_tau_s = 1.0;
+        let mut w = WindSim::new(p, 3);
+        let (mut s2, n) = (0.0f64, 200_000);
+        for k in 0..n {
+            let v = w.tick(0.01, k as f32 * 0.01);
+            s2 += (v[0] as f64) * (v[0] as f64);
+            assert_eq!(v[1], 0.0);
+        }
+        let sd = (s2 / n as f64).sqrt();
+        assert!((sd - 1.5).abs() < 0.15, "{sd}");
+
+        let mut g = WindParams::OFF;
+        g.gusts[0] = (2.0, 1.0, [0.0, 4.0, 0.0]);
+        g.n_gusts = 1;
+        let mut w = WindSim::new(g, 3);
+        assert_eq!(w.tick(0.01, 1.9), [0.0; 3]);
+        assert!((w.tick(0.01, 2.5)[1] - 4.0).abs() < 1e-4);
+        assert_eq!(w.tick(0.01, 3.1), [0.0; 3]);
     }
 
     fn clean() -> RangeSimParams {

@@ -56,7 +56,7 @@ use crate::imu_filter::{Biquad, ImuFilterParams};
 use crate::sim::degrade::{Degradation, Degrader};
 use crate::sim::harness::{FailCause, Rates, Tunables, FLYAWAY_MARGIN_M};
 use crate::sim::mag_sim::{MagSim, MagSimParams};
-use crate::sim::sensors::{BaroSim, GpsSim, RangeSim, RangeSimParams, Terrain};
+use crate::sim::sensors::{BaroSim, GpsSim, RangeSim, RangeSimParams, Terrain, WindParams, WindSim};
 use crate::sim::{MotorForces, QuadParams, QuadSim};
 
 use core::f32::consts::PI;
@@ -129,8 +129,9 @@ pub struct EstParams {
     pub range_fusion: bool,
     pub range: RangeFusionParams,
     /// Act on accel_mirror::AccelMirrorMonitor: once it declares a mirrored
-    /// horizontal axis, exclude the accelerometer as for the specific-force
-    /// invariant. The monitor always runs and is reported either way.
+    /// horizontal axis, exclude the accelerometer from the attitude update.
+    /// Off as in the firmware, which only warns; the monitor always runs
+    /// and is reported either way.
     pub accel_mirror_check: bool,
     pub mirror: MirrorParams,
     /// Once mirrored, predict the PosKF with body x/y specific force zeroed
@@ -162,7 +163,7 @@ impl EstParams {
             thrust_aid_always_sigma: crate::attitude_mekf::THRUST_AID_SIGMA_VALID,
             range_fusion: true,
             range: RangeFusionParams::FIRMWARE,
-            accel_mirror_check: true,
+            accel_mirror_check: false,
             mirror: MirrorParams::DEFAULT,
             mirror_kf_zero_xy: false,
         }
@@ -234,6 +235,10 @@ pub struct EstScenario {
     /// value is an unanchored-heading error (relative boot heading). The
     /// yaw reference starts here too, so the aircraft does not turn.
     pub start_yaw_deg: f32,
+    /// Turbulence and gusts on top of `plant.wind_ned`. OFF: steady wind.
+    pub wind: WindParams,
+    /// GPS fix delivery delay, s (receiver solution plus transport).
+    pub gps_latency_s: f32,
 }
 
 impl EstScenario {
@@ -270,6 +275,8 @@ impl EstScenario {
             track_vel_ne: [0.0; 2],
             track_start_s: 0.0,
             start_yaw_deg: 0.0,
+            wind: WindParams::OFF,
+            gps_latency_s: 0.0,
         }
     }
 }
@@ -483,6 +490,8 @@ pub fn run_traced(
         sc.gps_sigma_vel_v,
         seed ^ 0x6750_5300,
     );
+    gps.set_latency(sc.gps_latency_s);
+    let mut wind = WindSim::new(sc.wind, seed ^ 0x3714_D000);
     let mut baro = BaroSim::new(
         25.0,
         sc.baro_sigma,
@@ -563,6 +572,12 @@ pub fn run_traced(
     for step in 0..steps {
         let t = step as f32 * dt;
         let outer = step % ACCEL_DECIMATION as usize == 0;
+        if sc.wind.enabled() {
+            let w = wind.tick(dt, t);
+            for i in 0..3 {
+                sim.params.wind_ned[i] = sc.plant.wind_ned[i] + w[i];
+            }
+        }
 
         // ---- Sensors ----
         if let Some(fix) = gps.tick_full(

@@ -1,0 +1,23 @@
+# Position hold in gusty wind: steady 4/2 m/s plus turbulence (1.5 m/s 1-sigma
+# horizontal, 0.5 vertical, 2 s correlation) and three discrete 1-cosine
+# gusts, 3 to 6 m/s. The wind acts through drag only, so the accelerometer
+# sees the drag change and the drag-induced tilt moves continuously -- the
+# case the steady-wind scenarios cannot show. Also the false-trip case for
+# accel_mirror: a gust's drag leads the velocity it causes.
+total_s = 30
+seeds = [1, 2, 3, 4]
+gyro.sigma = 1.0
+gyro.bias = [0.5, -0.3, 0.2]
+accel.sigma = 0.5
+ctrl.rate_kp = 0.009
+ctrl.rate_kd = 0.00015
+pos_hold = true
+wind_ned = [4, 2, 0]
+wind.turb_sigma = [1.5, 1.5, 0.5]
+wind.turb_tau_s = 2.0
+# (start s, duration s, peak N, E, D m/s)
+wind.gusts = [[8, 2, 6, 0, 0], [15, 1.5, 0, -5, 0], [22, 3, -4, 4, 1]]
+pass.max_rmse_attitude = 2.0
+pass.max_rmse_altitude = 0.5
+pass.max_overshoot = 0.25
+pass.max_divergence = 0
