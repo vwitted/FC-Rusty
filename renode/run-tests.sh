@@ -220,6 +220,32 @@ if matches dshot-gpio slow; then
     rm -f "$LOG"
 fi
 
+# ------------------------------------------------------------- range-module
+# The range-module firmware (WeAct H743 core board; same MCU, same stock
+# platform). Injects TFmini Plus and PTGC-12X frames on USART2/USART3 and
+# decodes what leaves USART1, the link to the FC. range_link.py decodes the
+# link frames independently of range-proto and asserts source, seq, status,
+# range, sigma and age for each.
+if matches range-module; then
+    echo "==> range-module: sensor frames in, link frames out"
+    want target/renode/range-module
+    LOG="$(mktemp)"
+    U1="$(mktemp)"; U2="$(mktemp)"; U3="$(mktemp)"
+    timeout 600 "$RENODE" --disable-xwt --console --plain \
+        -e "\$link=@$(cygpath -m "$U1"); \$tfm=@$(cygpath -m "$U2"); \$lrf=@$(cygpath -m "$U3"); include @renode/checks/range-module.resc" 2>&1 \
+        | head -c 400000 > "$LOG"
+    if grep -q "There was an error" "$LOG"; then
+        bad "script ran" "$(grep -m1 -A1 'There was an error' "$LOG" | tail -1)"
+    fi
+    # Each checker line is one assertion; count them into PASS/FAIL.
+    OUT="$(python renode/checks/range_link.py "$U1" "$U2" "$U3" 2>&1)"
+    sed 's/^/    /' <<<"$OUT"
+    PASS=$((PASS + $(grep -c '^ok ' <<<"$OUT")))
+    FAIL=$((FAIL + $(grep -c '^FAIL ' <<<"$OUT")))
+    grep -qE '^(ok|FAIL) ' <<<"$OUT" || bad "range_link.py ran" "no assertions printed"
+    rm -f "$LOG" "$U1" "$U2" "$U3"
+fi
+
 # ------------------------------------------------------------------ esc-model
 if matches esc-model slow; then
     echo "==> esc-model: a simulated ESC decodes the emulated DShot wire"

@@ -1,0 +1,101 @@
+# range-module.resc — the range-module firmware end to end on its UARTs.
+#
+# Boots the range-module ELF (WeAct H743 core board; same STM32H743VI as the
+# FC, so the stock platform applies), injects sensor frames and records what
+# the firmware transmits. range_link.py then asserts on the three captures:
+#
+#   $lrf   USART3 TX: the PTGC-12X continuous-mode request.
+#   $tfm   USART2 TX: the TFmini Plus output-enable command.
+#   $link  USART1 TX: one link frame per injected reading, CRC-valid, with
+#          the expected source, seq, status, range, sigma and age.
+#
+# Injected (each byte list is one frame):
+#   t=0.10 s  TFmini 250 cm / strength 1000 (x3); PTGC STA=1, 100 dm
+#   t=0.15 s  TFmini dist 0 / strength 50 (no return)
+#   t=0.20 s  TFmini 250 cm / strength 1000 (x2)
+#
+# The PTGC reply arrives ~0.1 s after boot, before its assumed 250 ms
+# latency has elapsed: that is the case that once panicked on Instant
+# underflow, and this check keeps it covered.
+#
+# Run from the repo root with absolute output paths, e.g.
+#   renode --console -e '$link=@C:/tmp/l.bin; $tfm=@C:/tmp/t.bin; $lrf=@C:/tmp/p.bin; include @renode/checks/range-module.resc'
+
+mach create "RM"
+machine LoadPlatformDescription @platforms/cpus/stm32h743.repl
+sysbus.usart1 CreateFileBackend $link true
+sysbus.usart2 CreateFileBackend $tfm true
+sysbus.usart3 CreateFileBackend $lrf true
+sysbus LoadELF @target/renode/range-module
+
+emulation RunFor "0.1"
+sysbus.usart2 WriteChar 0x59
+sysbus.usart2 WriteChar 0x59
+sysbus.usart2 WriteChar 0xFA
+sysbus.usart2 WriteChar 0x00
+sysbus.usart2 WriteChar 0xE8
+sysbus.usart2 WriteChar 0x03
+sysbus.usart2 WriteChar 0xC8
+sysbus.usart2 WriteChar 0x08
+sysbus.usart2 WriteChar 0x67
+sysbus.usart2 WriteChar 0x59
+sysbus.usart2 WriteChar 0x59
+sysbus.usart2 WriteChar 0xFA
+sysbus.usart2 WriteChar 0x00
+sysbus.usart2 WriteChar 0xE8
+sysbus.usart2 WriteChar 0x03
+sysbus.usart2 WriteChar 0xC8
+sysbus.usart2 WriteChar 0x08
+sysbus.usart2 WriteChar 0x67
+sysbus.usart2 WriteChar 0x59
+sysbus.usart2 WriteChar 0x59
+sysbus.usart2 WriteChar 0xFA
+sysbus.usart2 WriteChar 0x00
+sysbus.usart2 WriteChar 0xE8
+sysbus.usart2 WriteChar 0x03
+sysbus.usart2 WriteChar 0xC8
+sysbus.usart2 WriteChar 0x08
+sysbus.usart2 WriteChar 0x67
+sysbus.usart3 WriteChar 0x55
+sysbus.usart3 WriteChar 0xAA
+sysbus.usart3 WriteChar 0x89
+sysbus.usart3 WriteChar 0x01
+sysbus.usart3 WriteChar 0x00
+sysbus.usart3 WriteChar 0x00
+sysbus.usart3 WriteChar 0x64
+sysbus.usart3 WriteChar 0xED
+emulation RunFor "0.05"
+sysbus.usart2 WriteChar 0x59
+sysbus.usart2 WriteChar 0x59
+sysbus.usart2 WriteChar 0x00
+sysbus.usart2 WriteChar 0x00
+sysbus.usart2 WriteChar 0x32
+sysbus.usart2 WriteChar 0x00
+sysbus.usart2 WriteChar 0xC8
+sysbus.usart2 WriteChar 0x08
+sysbus.usart2 WriteChar 0xB4
+emulation RunFor "0.05"
+sysbus.usart2 WriteChar 0x59
+sysbus.usart2 WriteChar 0x59
+sysbus.usart2 WriteChar 0xFA
+sysbus.usart2 WriteChar 0x00
+sysbus.usart2 WriteChar 0xE8
+sysbus.usart2 WriteChar 0x03
+sysbus.usart2 WriteChar 0xC8
+sysbus.usart2 WriteChar 0x08
+sysbus.usart2 WriteChar 0x67
+sysbus.usart2 WriteChar 0x59
+sysbus.usart2 WriteChar 0x59
+sysbus.usart2 WriteChar 0xFA
+sysbus.usart2 WriteChar 0x00
+sysbus.usart2 WriteChar 0xE8
+sysbus.usart2 WriteChar 0x03
+sysbus.usart2 WriteChar 0xC8
+sysbus.usart2 WriteChar 0x08
+sysbus.usart2 WriteChar 0x67
+emulation RunFor "0.1"
+
+echo "RESULT-BEGIN"
+sysbus.cpu PC
+echo "RESULT-END"
+quit

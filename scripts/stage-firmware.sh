@@ -36,10 +36,14 @@ echo "==> building motor-test firmware"
 cargo build --release --features motor-test
 cp "$OUT" "$DEST/fc-firmware-motortest"
 
+echo "==> building range-module firmware"
+cargo build --release -p range-module
+cp "$REPO/target/thumbv7em-none-eabihf/release/range-module" "$DEST/range-module"
+
 echo "==> building flight firmware"
 cargo build --release
 cp "$OUT" "$DEST/fc-firmware"
 
 echo
-echo "staged in target/renode/: fc-firmware (flight), fc-firmware-motortest (bench)"
+echo "staged in target/renode/: fc-firmware (flight), fc-firmware-motortest (bench), range-module"
 echo "run the checks with scripts/test-<name>.sh, or renode/run-tests.sh"

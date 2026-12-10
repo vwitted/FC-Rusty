@@ -14,7 +14,7 @@ rem ELF-dependent checks need scripts\stage-firmware.cmd to have run.
 
 if "%~1"=="" (
     echo usage: renode-check.cmd ^<check-name^>
-    echo   boot-smoke  logger-uart  flight-bringup  sim-baseline  dshot-gpio  esc-model
+    echo   boot-smoke  logger-uart  flight-bringup  sim-baseline  dshot-gpio  esc-model  range-module
     exit /b 2
 )
 

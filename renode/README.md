@@ -102,8 +102,9 @@ calls `FinishTransmission()` only when TSIZE > 0, and embassy writes 0.
 
 ## Checks
 
-Two tiers, 8 checks. Five need a staged ELF: flight for boot-smoke,
-logger-uart and flight-bringup; motor-test for dshot-gpio and esc-model. For
+Two tiers, 9 checks. Six need a staged ELF: flight for boot-smoke,
+logger-uart and flight-bringup; motor-test for dshot-gpio and esc-model;
+range-module for range-module (the separate range-module firmware). For
 what each asserts and why, and for editing the suite, see the
 `renode-tests` skill (`.claude/skills/renode-tests/SKILL.md`).
 

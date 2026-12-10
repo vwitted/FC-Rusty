@@ -9,8 +9,9 @@ license = "MIT"
 # repo root act on it alone unless `-p <member>` is given, so the FC build,
 # test and Renode commands are unchanged.
 #   range-proto   no_std rangefinder protocols shared with the range module
+#   range-module  firmware for the range module (WeAct H743 core board)
 [workspace]
-members = ["range-proto"]
+members = ["range-proto", "range-module"]
 
 [lib]
 name = "fc_rusty"

@@ -1,0 +1,52 @@
+[package]
+name = "range-module"
+version = "0.1.0"
+rust-version = "1.85.0"
+edition = "2024"
+license = "MIT"
+description = "Range module firmware (WeAct Studio STM32H743VIT6 core board): reads the TFmini Plus and PTGC-12X and forwards timestamped readings to the flight controller."
+
+[[bin]]
+name = "range-module"
+path = "src/main.rs"
+test = false
+bench = false
+
+# Build from the repo root with `cargo build --release -p range-module`.
+# The root .cargo/config.toml supplies the target (thumbv7em-none-eabihf)
+# and the probe-rs runner (STM32H743VITx, the same part as the FC), and
+# the root [profile.release] applies (cargo ignores member profiles).
+
+[dependencies]
+range-proto = { path = "../range-proto", features = ["defmt"] }
+
+embassy-executor = { version = "0.9", features = [
+    "arch-cortex-m",
+    "executor-thread",
+    "defmt",
+] }
+# No "memory-x": the repo-root memory.x is used (see build.rs).
+embassy-stm32 = { version = "0.4", features = [
+    "stm32h743vi",
+    "time-driver-tim2",
+    "exti",
+    "defmt",
+] }
+# 1 MHz tick: no flash erase or long critical sections on this board, so
+# the 16-bit time driver's masked-interrupt limit (65 ms) is not a concern.
+embassy-time = { version = "0.5", features = [
+    "defmt",
+    "defmt-timestamp-uptime",
+    "tick-hz-1_000_000",
+] }
+embassy-sync = { version = "0.7", features = ["defmt"] }
+embedded-io-async = "0.6"
+static_cell = "2"
+
+cortex-m = { version = "0.7", features = ["inline-asm", "critical-section-single-core"] }
+cortex-m-rt = "0.7"
+
+# Logging over RTT through the SWD probe.
+defmt = "0.3"
+defmt-rtt = "0.4"
+panic-probe = { version = "0.3", features = ["print-defmt"] }

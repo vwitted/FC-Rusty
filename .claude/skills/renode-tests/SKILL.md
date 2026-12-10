@@ -52,6 +52,15 @@ every path in a check is repo-relative (`@renode/...`, `@target/renode/...`).
   host time per virtual second. The UART file backend needs an absolute
   path, so the runner passes `$uart` via `-e` and includes the .resc from
   there.
+- **range-module** (~15 s) — the range-module firmware (`range-module/`,
+  WeAct H743 core board, same MCU and stock platform). Injects TFmini Plus
+  and PTGC-12X frames on USART2/USART3 and captures USART1-3 with file
+  backends (`$link`, `$tfm`, `$lrf` via `-e`). `renode/checks/range_link.py`
+  decodes the link frames independently of range-proto and asserts the PTGC
+  request, the TFmini output-enable command, and source, seq, status,
+  range, sigma and age per frame. The PTGC reply arrives before its assumed
+  250 ms latency has elapsed, which once panicked on `Instant` underflow.
+  Verified to fail on empty captures.
 - **sim-baseline** (~10 s) — the only check that is not Renode. Runs the
   HOST sim (`sim_sweep --csv`) and diffs 96 rows against
   `tests/sim-baseline.csv` using `tests/check-sim-baseline.py`.
@@ -101,6 +110,7 @@ what it needs:
     scripts\test-sim-baseline.cmd
     scripts\test-dshot-gpio.cmd
     scripts\test-esc-model.cmd
+    scripts\test-range-module.cmd
 
 Each has a `.sh` twin for Git Bash. They are thin: each calls
 `scripts/renode-check.{sh,cmd} <name>`, which hands off to
@@ -117,10 +127,10 @@ Each has a `.sh` twin for Git Bash. They are thin: each calls
 
 ## Staging the ELFs
 
-Five checks need an ELF staged in `target/renode/`: `fc-firmware` (flight,
-for boot-smoke, logger-uart and flight-bringup) and `fc-firmware-motortest`
-(built with `--features motor-test`, for dshot-gpio and esc-model). The
-runner says so if one is MISSING.
+Six checks need an ELF staged in `target/renode/`: `fc-firmware` (flight,
+for boot-smoke, logger-uart and flight-bringup), `fc-firmware-motortest`
+(built with `--features motor-test`, for dshot-gpio and esc-model) and
+`range-module` (for range-module). The runner says so if one is MISSING.
 
 It cannot tell you one is STALE, which is the failure that actually
 happens: a stale ELF passes, having reported on the wrong firmware. On
