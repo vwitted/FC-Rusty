@@ -205,6 +205,14 @@ fn apply_param(p: &mut EstParams, k: &str, v: &Val) -> bool {
         "latency.fit_heading" => p.latency.fit_heading = v.boolean(k),
         "est.latency_gyro_pull_tau_s" => p.latency_gyro_pull_tau_s = x(),
         "est.latency_alt_baseline_s" => p.latency_alt_baseline_s = x(),
+        "est.comp_delay_d0_windows" => p.comp_delay_d0_windows = x() as u32,
+        "est.comp_delay_source" => {
+            p.comp_delay_source = match x() as u32 {
+                0 => est_eval::DelaySource::None,
+                1 => est_eval::DelaySource::Truth,
+                _ => est_eval::DelaySource::Estimate,
+            }
+        }
         "mirror.hp_tau_s" => p.mirror.hp_tau_s = x(),
         "mirror.window_tau_s" => p.mirror.window_tau_s = x(),
         "mirror.warmup_fixes" => p.mirror.warmup_fixes = x() as u32,

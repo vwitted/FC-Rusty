@@ -155,7 +155,28 @@ pub struct EstParams {
     /// (gps_latency::AltitudeRate), instead of the receiver's vertical
     /// velocity. 0 = off.
     pub latency_alt_baseline_s: f32,
+    /// Delay-matched GPS compensation (iteration 10, revisited with a
+    /// latency): compensate the specific force from D update windows ago
+    /// with the GPS acceleration that describes it, then rotate it into the
+    /// current body frame through the MEKF's relative rotation.
+    /// D = comp_delay_d0_windows + the latency in windows, the latency
+    /// taken from `comp_delay_source`. D = 0 is the firmware today.
+    pub comp_delay_d0_windows: u32,
+    pub comp_delay_source: DelaySource,
 }
+
+/// Where the latency part of the compensation delay comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelaySource {
+    None,
+    /// The scenario's true GPS latency (oracle).
+    Truth,
+    /// gps_latency's estimate once confident; none before.
+    Estimate,
+}
+
+/// Update windows held for delay matching (10 ms each).
+const COMP_HISTORY: usize = 128;
 
 impl EstParams {
     /// What main.rs constructs today.
@@ -186,9 +207,11 @@ impl EstParams {
             mirror_kf_zero_xy: false,
             latency_truth_input: false,
             latency: LatencyParams::DEFAULT,
-            latency_raw_body_z: false,
+            latency_raw_body_z: true,
             latency_gyro_pull_tau_s: 0.0,
-            latency_alt_baseline_s: 0.0,
+            latency_alt_baseline_s: 1.0,
+            comp_delay_d0_windows: 0,
+            comp_delay_source: DelaySource::None,
         }
     }
 }
@@ -565,6 +588,11 @@ pub fn run_traced(
     let mut pending_baro = None;
     let mut last_fix_t = 0.0f32;
     let mut accel_dec = AccelDecimator::new();
+    // (specific force g, euler, quaternion) per update window, newest at
+    // comp_head - 1.
+    let mut comp_hist = [([0.0f32; 3], [0.0f32; 3], [1.0f32, 0.0, 0.0, 0.0]); COMP_HISTORY];
+    let mut comp_head = 0usize;
+    let mut comp_len = 0usize;
     let mut a_kf = [0.0f32; 3];
     let mut clipped_in_window = false;
     let mut kf_coast = false;
@@ -684,7 +712,27 @@ pub fn run_traced(
             let a_upd = if p.accel_window_mean { m } else { a_est };
             a_kf = if p.accel_window_mean || p.accel_window_mean_kf { m } else { a_est };
             let a_g = [a_upd[0] / G_MPS2, a_upd[1] / G_MPS2, a_upd[2] / G_MPS2];
-            let a_c = compensate_specific_force_g(a_g, gps_accel.accel_ned(), mekf.euler());
+            let lat_windows = match p.comp_delay_source {
+                DelaySource::None => 0,
+                DelaySource::Truth => libm::roundf(sc.gps_latency_s / dt_outer) as usize,
+                DelaySource::Estimate => latency.latency_s().map_or(0, |l| libm::roundf(l / dt_outer) as usize),
+            };
+            let d = p.comp_delay_d0_windows as usize + lat_windows;
+            assert!(d < COMP_HISTORY, "compensation delay {d} windows exceeds the history");
+            comp_hist[comp_head] = (a_g, mekf.euler(), mekf.quaternion());
+            comp_head = (comp_head + 1) % COMP_HISTORY;
+            comp_len = (comp_len + 1).min(COMP_HISTORY);
+            let a_c = if d == 0 {
+                compensate_specific_force_g(a_g, gps_accel.accel_ned(), mekf.euler())
+            } else {
+                // Before D windows are held, the oldest stands in (start-up only).
+                let (a_then, e_then, q_then) = comp_hist[(comp_head + 2 * COMP_HISTORY - 1 - d.min(comp_len - 1)) % COMP_HISTORY];
+                let c = compensate_specific_force_g(a_then, gps_accel.accel_ned(), e_then);
+                // Body(then) -> nav -> body(now).
+                let n = quat_rotate(q_then, c);
+                let q = mekf.quaternion();
+                quat_rotate([q[0], -q[1], -q[2], -q[3]], n)
+            };
             if specific_force_implausible([m[0] / G_MPS2, m[1] / G_MPS2, m[2] / G_MPS2]) {
                 sf_run = sf_run.saturating_add(1);
             } else {
