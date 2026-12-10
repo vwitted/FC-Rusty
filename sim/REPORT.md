@@ -27,7 +27,8 @@ rule"). Every candidate is logged in sim/ITERATIONS.md.
   - `divergence_count`: seeds that crashed, tumbled or drifted, or whose estimator error exceeded 30°,
     10 m or 50 m.
 - **Acceptance.** A candidate needed at least one metric to improve, and no metric to regress against
-  either the current best or the frozen `sim/baseline.json`. The noise floor was max(1 %, 0.002), fixed
+  either the current best or `sim/baseline.json` (frozen through iteration 25, then re-blessed; the
+  "baseline" columns below are the original). The noise floor was max(1 %, 0.002), fixed
   before the baseline was taken.
   - "No regression" was implemented as **nothing worse than that floor**, not zero change. With
     deterministic seeds every parameter change moves every metric slightly, so zero tolerance would accept
