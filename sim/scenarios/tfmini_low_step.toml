@@ -1,0 +1,41 @@
+# Short-range sensor at low height, through the range module: fly north at
+# 1 m/s (from t = 5 s) at a held 3 m across a 0.5 m step (a kerb or low
+# wall) at 15 m north, with a TFmini Plus-class rangefinder. Exercises the
+# PosKF at ~100 Hz range updates with a ~26 mm sigma and a reported age:
+# the regime the landing gates (touchdown 1-sigma <= 0.1 m) depend on.
+total_s = 40
+start_alt = 3
+track_vel_ne = [1, 0]
+track_start_s = 5
+terrain.step_n_m = 15
+terrain.step_height_m = 0.5
+# Realistic sensor floor shared by every scenario: vibration-dominated gyro
+# noise (see sim_sweep NOISE_FLOOR note), a modest gyro bias for the MEKF to
+# learn, and accel white noise.
+seeds = [1, 2, 3, 4]
+gyro.sigma = 1.0
+gyro.bias = [0.5, -0.3, 0.2]
+accel.sigma = 0.5
+# Controller: the GA-fitted rate gains, as in every other scenario.
+ctrl.rate_kp = 0.009
+ctrl.rate_kd = 0.00015
+pos_hold = true
+wind_ned = [2, 1, 0]
+# TFmini Plus via the range module: 100 Hz; sigma 2.6 cm (the module's
+# figure at 2-5 m: +/-5 cm accuracy as 2 sigma, repeatability, 1 cm
+# quantisation); 0.1-12 m window; age reported (~6 ms). Dropout and false
+# returns are assumptions: the manual gives neither.
+range.rate_hz = 100
+range.sigma_abs = 0.026
+range.sigma_prop = 0.0
+range.min_m = 0.1
+range.max_m = 12
+range.false_rate = 0.005
+range.dropout = 0.01
+range.latency_s = 0.006
+range.reports_age = true
+range.max_tilt_deg = 60
+pass.max_rmse_attitude = 2.0
+pass.max_rmse_altitude = 0.5
+pass.max_overshoot = 0.25
+pass.max_divergence = 0

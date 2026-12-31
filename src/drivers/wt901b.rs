@@ -356,6 +356,162 @@ pub mod config {
     pub fn set_bandwidth(bw_code: u8) -> [u8; 5] {
         write_command(0x1F, bw_code as u16)
     }
+
+    /// CALSW register (0x01) — calibration mode control.
+    /// Writing 0x02 enters magnetic-field calibration mode: the IMU
+    /// accumulates mag samples while the user rotates the sensor
+    /// through all orientations. Exiting the mode (0x00) computes
+    /// and stores the bias coefficients; a subsequent SAVE persists
+    /// them to flash.
+    pub fn start_mag_calibration() -> [u8; 5] {
+        write_command(0x01, 0x0002)
+    }
+
+    /// Exit calibration mode. Computes bias from samples gathered
+    /// since `start_mag_calibration` and holds them in RAM. Send
+    /// SAVE afterwards to persist.
+    pub fn exit_calibration() -> [u8; 5] {
+        write_command(0x01, 0x0000)
+    }
+}
+
+// ---- Startup configuration (runs once at boot over UART TX) ----
+
+/// Target baud rate after configuration.
+pub const TARGET_BAUD: u32 = 115_200;
+
+/// Send a command and wait for the WT901B to process it.
+/// The datasheet requires ~200ms between commands.
+async fn send_cmd(
+    tx: &mut embassy_stm32::usart::UartTx<'_, embassy_stm32::mode::Async>,
+    cmd: &[u8; 5],
+) {
+    let _ = tx.write(cmd).await;
+    embassy_time::Timer::after(embassy_time::Duration::from_millis(200)).await;
+}
+
+/// Configure the WT901B at boot time.
+///
+/// Auto-detects whether the IMU is already at 115200 (from a
+/// previous config+power-cycle) or still at factory 9600.
+///
+/// - If already at 115200: sends sensor config, done.
+/// - If at 9600: sends sensor config + baud change + save.
+///   The baud change takes effect after the next power cycle.
+///   Continues reading at 9600 for this session.
+///
+/// Returns the actual baud rate the UART is set to (9600 or 115200).
+pub async fn configure(
+    tx: &mut embassy_stm32::usart::UartTx<'static, embassy_stm32::mode::Async>,
+    rx: &mut embassy_stm32::usart::UartRx<'static, embassy_stm32::mode::Async>,
+) -> u32 {
+    use embassy_time::{Duration, Timer};
+
+    // Give the IMU time to boot after power-on
+    Timer::after(Duration::from_millis(500)).await;
+
+    // ---- Phase 1: try 115200 (IMU already configured from a previous boot) ----
+    tx.set_baudrate(TARGET_BAUD).unwrap();
+    rx.set_baudrate(TARGET_BAUD).unwrap();
+    Timer::after(Duration::from_millis(50)).await;
+
+    if probe_for_data(rx).await {
+        defmt::info!("WT901B: detected at 115200, sending sensor config");
+        send_sensor_config(tx).await;
+        return TARGET_BAUD;
+    }
+
+    // ---- Phase 2: fall back to 9600 (factory default) ----
+    defmt::info!("WT901B: no data at 115200, trying 9600");
+    tx.set_baudrate(9600).unwrap();
+    rx.set_baudrate(9600).unwrap();
+    Timer::after(Duration::from_millis(50)).await;
+
+    if !probe_for_data(rx).await {
+        defmt::warn!("WT901B: no data at 9600 either — check wiring!");
+        return 9600;
+    }
+
+    defmt::info!("WT901B: detected at 9600, configuring");
+
+    // Send sensor config at 9600
+    send_sensor_config(tx).await;
+
+    // Queue baud rate change + save — takes effect after power cycle
+    send_cmd(tx, &UNLOCK).await;
+    send_cmd(tx, &config::set_baud_rate(0x06)).await; // 115200
+    send_cmd(tx, &SAVE).await;
+
+    defmt::info!("WT901B: config saved. Baud→115200 takes effect after power cycle.");
+    defmt::info!("WT901B: running at 9600 for this session");
+
+    9600
+}
+
+/// Send the sensor configuration commands (output rate, content, mode, bandwidth).
+async fn send_sensor_config(
+    tx: &mut embassy_stm32::usart::UartTx<'_, embassy_stm32::mode::Async>,
+) {
+    send_cmd(tx, &UNLOCK).await;
+    // 200 Hz output rate
+    send_cmd(tx, &config::set_output_rate(0x0B)).await;
+    // Output: acc + gyro + angle + baro + quat (0x024E)
+    send_cmd(tx, &config::set_output_content(0x024E)).await;
+    // 6-axis mode: gyro-only heading, no mag influence on yaw
+    send_cmd(tx, &config::set_6axis_mode()).await;
+    // 256 Hz sensor bandwidth (let our own D-term LPF handle filtering)
+    send_cmd(tx, &config::set_bandwidth(0x00)).await;
+    send_cmd(tx, &SAVE).await;
+}
+
+/// Listen for ~500ms and return true if any valid WT901B packet arrives.
+///
+/// Reads one byte at a time so that a single framing/noise error doesn't
+/// trash a 32-byte window of otherwise-good data — the parser's sync-seek
+/// (WaitSync state) recovers from stray bytes naturally. UART errors are
+/// logged but don't abort the probe; only the deadline does.
+async fn probe_for_data(
+    rx: &mut embassy_stm32::usart::UartRx<'_, embassy_stm32::mode::Async>,
+) -> bool {
+    use embassy_time::{Duration, Instant};
+
+    let mut parser = Wt901bParser::new();
+    let mut byte = [0u8; 1];
+    let mut uart_errors: u32 = 0;
+    let mut bytes_seen: u32 = 0;
+    let deadline = Instant::now() + Duration::from_millis(500);
+
+    while Instant::now() < deadline {
+        let remaining = deadline - Instant::now();
+        match embassy_time::with_timeout(remaining, rx.read(&mut byte)).await {
+            Ok(Ok(())) => {
+                bytes_seen += 1;
+                if parser.push_byte(byte[0]).is_some() {
+                    defmt::info!(
+                        "WT901B probe: valid packet after {} bytes, {} UART errors",
+                        bytes_seen, uart_errors
+                    );
+                    return true;
+                }
+            }
+            Ok(Err(_)) => {
+                // Framing/noise/overrun — keep probing, peripheral recovers.
+                uart_errors = uart_errors.saturating_add(1);
+            }
+            Err(_) => {
+                // Deadline elapsed during this read.
+                break;
+            }
+        }
+    }
+
+    if bytes_seen > 0 || uart_errors > 0 {
+        defmt::info!(
+            "WT901B probe: no valid packet — saw {} bytes, {} UART errors",
+            bytes_seen, uart_errors
+        );
+    }
+    false
 }
 
 #[cfg(test)]

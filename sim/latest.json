@@ -1,0 +1,22 @@
+{
+  "rules": {"rel_eps": 0.01, "abs_eps": {"rmse_attitude": 0.002, "rmse_altitude": 0.002, "max_overshoot": 0.002}, "lower_is_better": true},
+  "scenarios": {
+    "accel_saturation": {"rmse_attitude": 0.860580, "rmse_altitude": 0.316112, "max_overshoot": 0.000000, "divergence_count": 0, "pass": true},
+    "accel_sign_x": {"rmse_attitude": 6.241545, "rmse_altitude": 0.203499, "max_overshoot": 0.000000, "divergence_count": 0, "pass": false},
+    "accel_sign_y": {"rmse_attitude": 6.293218, "rmse_altitude": 0.200419, "max_overshoot": 0.000000, "divergence_count": 0, "pass": false},
+    "accel_sign_z": {"rmse_attitude": 2.788674, "rmse_altitude": 0.219916, "max_overshoot": 0.000000, "divergence_count": 0, "pass": false},
+    "airmode_transitions": {"rmse_attitude": 0.910094, "rmse_altitude": 0.186411, "max_overshoot": 0.072518, "divergence_count": 0, "pass": true},
+    "altitude_steps": {"rmse_attitude": 0.601324, "rmse_altitude": 0.206979, "max_overshoot": 0.143602, "divergence_count": 0, "pass": true},
+    "baro_drift_long": {"rmse_attitude": 0.256772, "rmse_altitude": 0.355446, "max_overshoot": 0.000000, "divergence_count": 0, "pass": true},
+    "gps_dropout_10s": {"rmse_attitude": 1.316814, "rmse_altitude": 0.205216, "max_overshoot": 0.000000, "divergence_count": 0, "pass": true},
+    "gps_latency": {"rmse_attitude": 0.826638, "rmse_altitude": 0.204246, "max_overshoot": 0.000000, "divergence_count": 0, "pass": true},
+    "gusts": {"rmse_attitude": 0.523923, "rmse_altitude": 0.203824, "max_overshoot": 0.000000, "divergence_count": 0, "pass": true},
+    "gyro_sign_x": {"rmse_attitude": null, "rmse_altitude": null, "max_overshoot": null, "divergence_count": 4, "pass": false},
+    "gyro_sign_y": {"rmse_attitude": null, "rmse_altitude": null, "max_overshoot": null, "divergence_count": 4, "pass": false},
+    "gyro_sign_z": {"rmse_attitude": 20.837246, "rmse_altitude": 1.746897, "max_overshoot": 0.000000, "divergence_count": 2, "pass": false},
+    "nominal_hover": {"rmse_attitude": 0.524162, "rmse_altitude": 0.202269, "max_overshoot": 0.000000, "divergence_count": 0, "pass": true},
+    "terrain_slope": {"rmse_attitude": 0.440321, "rmse_altitude": 0.174834, "max_overshoot": 0.000000, "divergence_count": 0, "pass": true},
+    "terrain_step": {"rmse_attitude": 0.520855, "rmse_altitude": 0.165983, "max_overshoot": 0.000000, "divergence_count": 0, "pass": true},
+    "tfmini_low_step": {"rmse_attitude": 0.363727, "rmse_altitude": 0.157289, "max_overshoot": 0.000000, "divergence_count": 0, "pass": true}
+  }
+}

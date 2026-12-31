@@ -108,6 +108,21 @@ pub struct GpsData {
     /// Vertical dilution of precision (from GSA)
     pub vdop: f32,
 
+    // ---- Reported accuracy (UBX only) ----
+    //
+    // `None` on the NMEA path: NMEA has no accuracy sentence, and an
+    // absent estimate must not read as a good one. A receiver's own 1σ
+    // estimate is a far better fusion gate than DOP, which describes
+    // satellite GEOMETRY and says nothing about multipath, interference
+    // or signal strength -- a receiver can report a textbook DOP while
+    // its velocity solution is metres per second wrong.
+    /// Horizontal position accuracy, 1σ metres (UBX NAV-PVT hAcc).
+    pub h_acc_m: Option<f32>,
+    /// Vertical position accuracy, 1σ metres (UBX NAV-PVT vAcc).
+    pub v_acc_m: Option<f32>,
+    /// Ground-speed accuracy, 1σ m/s (UBX NAV-PVT sAcc).
+    pub s_acc_ms: Option<f32>,
+
     // ---- Time (from RMC) ----
     /// UTC time: hours (0-23)
     pub hour: u8,
@@ -116,11 +131,41 @@ pub struct GpsData {
     /// UTC time: seconds (0-59)
     pub second: u8,
 
+    /// Measurement epoch of the solution on the receiver's clock, ms:
+    /// RMC UTC time of day (wraps at `epoch_wrap_ms` = 86_400_000) or
+    /// NAV-PVT iTOW (GPS time of week, 604_800_000). Only differences are
+    /// meaningful: the FC's clock has no relation to it, so it gives the
+    /// interval between measurements, not their latency. None when the
+    /// receiver sent no time.
+    pub epoch_ms: Option<u32>,
+    pub epoch_wrap_ms: u32,
+    /// Measurement epoch of `altitude_m`, same clock as `epoch_ms`. NMEA
+    /// reports altitude in GGA and velocity in RMC, separate sentences of
+    /// the same epoch that arrive at different times, so each carries its
+    /// own. None until an altitude with a time has been parsed.
+    pub alt_epoch_ms: Option<u32>,
+
     /// RMC fix valid flag ('A' = active/valid, 'V' = void)
     pub rmc_valid: bool,
 
     /// Bitfield of which sentences have been received
     pub updated: u8,
+}
+
+/// RMC time is time of day.
+pub const NMEA_EPOCH_WRAP_MS: u32 = 86_400_000;
+/// Longest interval `epoch_delta_s` accepts; beyond it the receiver has
+/// been silent and the delta says nothing about the current rate.
+pub const MAX_EPOCH_DELTA_MS: u32 = 2_000;
+
+/// Interval between two measurement epochs, s, across one wrap. None for
+/// a repeated epoch or a gap over `MAX_EPOCH_DELTA_MS`.
+pub fn epoch_delta_s(prev_ms: u32, cur_ms: u32, wrap_ms: u32) -> Option<f32> {
+    if wrap_ms == 0 || prev_ms >= wrap_ms || cur_ms >= wrap_ms {
+        return None;
+    }
+    let d = (cur_ms + wrap_ms - prev_ms) % wrap_ms;
+    (d > 0 && d <= MAX_EPOCH_DELTA_MS).then(|| d as f32 * 1e-3)
 }
 
 pub const UPDATED_GGA: u8 = 1 << 0;
@@ -145,15 +190,91 @@ impl GpsData {
             hdop: 99.9,
             pdop: 99.9,
             vdop: 99.9,
+            h_acc_m: Option::None,
+            v_acc_m: Option::None,
+            s_acc_ms: Option::None,
             hour: 0,
             minute: 0,
             second: 0,
+            epoch_ms: None,
+            epoch_wrap_ms: NMEA_EPOCH_WRAP_MS,
+            alt_epoch_ms: None,
             rmc_valid: false,
             updated: 0,
         }
     }
 
     /// Returns true if we have a valid fix (GGA reports fix + RMC active).
+    /// Is this fix good enough to fuse?
+    ///
+    /// One predicate, used by BOTH the position and the velocity paths in
+    /// `pos_kf_task`. It exists as a function rather than an inline
+    /// condition because having two copies is precisely how this went
+    /// wrong: commit 8788b2e added the DOP gate to the position/home-latch
+    /// path and left the velocity path on its original
+    /// `fix_mode != NoFix && satellites >= 3`, with no DOP check at all.
+    ///
+    /// That asymmetry is not harmless, because velocity fusion moves
+    /// POSITION. `PosKf::update_gps_velocity` builds a 6x2 gain, so
+    /// `x += K*y` corrects all six states -- the position states included
+    /// -- through the position/velocity cross-covariance, and `predict`
+    /// then integrates the velocity state into position on every tick.
+    /// So a fix that the position gate rejects could still drive the
+    /// position estimate through the velocity path, and before the home
+    /// latch there is no position fusion able to pull it back.
+    ///
+    /// `hdop > 0.0` rejects an absent or unparsed figure rather than
+    /// treating it as perfect. On the UBX path this field carries pDOP
+    /// (see `gps_adapt::ubx_to_nmea`), which is >= hDOP and therefore
+    /// errs toward rejecting fixes.
+    pub fn fix_quality_ok(&self, min_sats: u8, max_hdop: f32) -> bool {
+        self.fix_mode == FixMode::Fix3D
+            && self.satellites >= min_sats
+            && self.hdop > 0.0
+            && self.hdop < max_hdop
+    }
+
+    /// Is this fix's VELOCITY good enough to fuse?
+    ///
+    /// Velocity gets its own predicate because the receiver publishes a
+    /// direct 1σ estimate for it (`s_acc_ms`, UBX NAV-PVT sAcc) and that
+    /// is a strictly better test than DOP. DOP describes satellite
+    /// geometry; it does not see multipath, interference or weak signal,
+    /// so a receiver can report an excellent DOP while its Doppler
+    /// solution is badly wrong. sAcc is the receiver's own answer to the
+    /// question being asked.
+    ///
+    /// When sAcc is absent -- the NMEA path, which has no accuracy
+    /// sentence -- this falls back to the DOP gate. Absent is treated as
+    /// "unknown, use the weaker test", never as "good".
+    ///
+    /// The fix-type and satellite-count checks apply either way: sAcc is
+    /// meaningless without a solution behind it.
+    pub fn velocity_quality_ok(&self, min_sats: u8, max_s_acc: f32, max_hdop: f32) -> bool {
+        if self.fix_mode != FixMode::Fix3D || self.satellites < min_sats {
+            return false;
+        }
+        match self.s_acc_ms {
+            Some(s) => s >= 0.0 && s < max_s_acc,
+            None => self.hdop > 0.0 && self.hdop < max_hdop,
+        }
+    }
+
+    /// 1σ velocity noise to fuse this fix with, in m/s.
+    ///
+    /// Prefers the receiver's own sAcc over a fixed constant, clamped
+    /// into `[floor, ceiling]`. The floor stops an optimistic receiver
+    /// claiming a near-zero σ and letting one fix dominate the filter;
+    /// the ceiling is the gate threshold, so an accepted fix always has
+    /// some influence. `None` (NMEA) falls back to `floor`, which is the
+    /// behaviour that path already had.
+    pub fn velocity_sigma_ms(&self, floor: f32, ceiling: f32) -> f32 {
+        match self.s_acc_ms {
+            Some(s) if s.is_finite() => s.clamp(floor, ceiling),
+            _ => floor,
+        }
+    }
+
     pub fn has_fix(&self) -> bool {
         self.fix.has_fix() && self.rmc_valid
     }
@@ -304,8 +425,9 @@ impl NmeaParser {
     fn parse_gga(&mut self, end: usize) {
         let mut fields = FieldIter::new(&self.buf[7..end]); // skip "$GPGGA,"
 
-        // Field 1: time (hhmmss.ss) — parsed in RMC instead
-        fields.next();
+        // Field 1: time (hhmmss.ss). The clock fields are set from RMC;
+        // here only the epoch, which tags the altitude.
+        let gga_epoch = fields.next().and_then(epoch_of);
 
         // Field 2,3: latitude, N/S
         let lat_raw = fields.next();
@@ -338,6 +460,7 @@ impl NmeaParser {
         if let Some(alt_field) = fields.next() {
             if let Some(v) = parse_f32(alt_field) {
                 self.data.altitude_m = v;
+                self.data.alt_epoch_ms = gga_epoch;
             }
         }
 
@@ -548,12 +671,38 @@ fn parse_nmea_coord(field: &[u8]) -> Option<f64> {
     Some(degrees + minutes / 60.0)
 }
 
+/// Milliseconds since midnight from a "hhmmss.sss" field.
+fn epoch_of(field: &[u8]) -> Option<u32> {
+    if field.len() < 6 || !field[..6].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut frac_ms: u32 = 0;
+    if field.len() > 7 && field[6] == b'.' {
+        let mut scale = 100;
+        for &b in field[7..].iter().take(3) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            frac_ms += (b - b'0') as u32 * scale;
+            scale /= 10;
+        }
+    }
+    let s = (parse_u8(&field[0..2]) as u32 * 60 + parse_u8(&field[2..4]) as u32) * 60 + parse_u8(&field[4..6]) as u32;
+    Some(s * 1000 + frac_ms)
+}
+
 /// Parse UTC time from "hhmmss.ss" field.
+/// The fraction (up to milliseconds) sets `epoch_ms`: at 10 Hz every fix
+/// in a second shares the whole-second fields.
 fn parse_time(field: &[u8], data: &mut GpsData) {
-    if field.len() >= 6 {
+    if field.len() >= 6 && field[..6].iter().all(|b| b.is_ascii_digit()) {
         data.hour = parse_u8(&field[0..2]);
         data.minute = parse_u8(&field[2..4]);
         data.second = parse_u8(&field[4..6]);
+        data.epoch_ms = epoch_of(field);
+        data.epoch_wrap_ms = NMEA_EPOCH_WRAP_MS;
+    } else {
+        data.epoch_ms = None;
     }
 }
 
@@ -650,6 +799,9 @@ mod tests {
         assert_eq!(parser.data.satellites, 8);
         assert!((parser.data.hdop - 0.9).abs() < 0.01);
         assert!((parser.data.altitude_m - 545.4).abs() < 0.1);
+        // The altitude carries GGA's own epoch; RMC's clock is untouched.
+        assert_eq!(parser.data.alt_epoch_ms, Some((12 * 3600 + 35 * 60 + 19) * 1000));
+        assert_eq!(parser.data.epoch_ms, None);
 
         // Latitude: 48°07.038' = 48 + 7.038/60 = 48.1173°
         assert!((parser.data.latitude - 48.1173).abs() < 0.001);
@@ -670,6 +822,7 @@ mod tests {
         assert_eq!(parser.data.hour, 12);
         assert_eq!(parser.data.minute, 35);
         assert_eq!(parser.data.second, 19);
+        assert_eq!(parser.data.epoch_ms, Some((12 * 3600 + 35 * 60 + 19) * 1000));
 
         // Speed: 22.4 knots = 11.52 m/s
         assert!((parser.data.ground_speed_ms - 11.52).abs() < 0.1);
@@ -681,6 +834,25 @@ mod tests {
         assert!((parser.data.longitude - 11.51667).abs() < 0.001);
 
         assert!(parser.data.updated & UPDATED_RMC != 0);
+    }
+
+    #[test]
+    fn rmc_fraction_sets_the_epoch_to_the_millisecond() {
+        let mut d = GpsData::new();
+        parse_time(b"235959.25", &mut d);
+        assert_eq!(d.epoch_ms, Some(86_399_250));
+        parse_time(b"000000.1", &mut d);
+        assert_eq!(d.epoch_ms, Some(100));
+        parse_time(b"", &mut d);
+        assert_eq!(d.epoch_ms, None);
+    }
+
+    #[test]
+    fn epoch_delta_handles_the_wrap_and_rejects_repeats_and_gaps() {
+        assert_eq!(epoch_delta_s(1_000, 1_100, NMEA_EPOCH_WRAP_MS), Some(0.1));
+        assert_eq!(epoch_delta_s(86_399_950, 50, NMEA_EPOCH_WRAP_MS), Some(0.1));
+        assert_eq!(epoch_delta_s(1_000, 1_000, NMEA_EPOCH_WRAP_MS), None);
+        assert_eq!(epoch_delta_s(1_000, 5_000, NMEA_EPOCH_WRAP_MS), None);
     }
 
     #[test]
@@ -896,4 +1068,174 @@ mod tests {
         assert!((parse_f64(b"100").unwrap() - 100.0).abs() < 0.0001);
         assert!(parse_f64(b"").is_none());
     }
+
+    // ---- Fusion quality gate ----
+
+    fn good() -> GpsData {
+        let mut g = GpsData::new();
+        g.fix_mode = FixMode::Fix3D;
+        g.satellites = 9;
+        g.hdop = 1.2;
+        g
+    }
+
+    #[test]
+    fn a_healthy_fix_passes_the_gate() {
+        assert!(good().fix_quality_ok(4, 2.5));
+    }
+
+    #[test]
+    fn a_searching_receiver_is_rejected_on_every_axis() {
+        // These are the states a receiver passes through on its way to a
+        // fix. Each one used to reach the velocity path, which moves
+        // position through the KF cross-covariance.
+        let mut g = good();
+        g.fix_mode = FixMode::NoFix;
+        assert!(!g.fix_quality_ok(4, 2.5), "no fix");
+
+        let mut g = good();
+        g.fix_mode = FixMode::Fix2D;
+        assert!(!g.fix_quality_ok(4, 2.5), "2D fix has no usable vertical solution");
+
+        let mut g = good();
+        g.satellites = 3;
+        assert!(!g.fix_quality_ok(4, 2.5), "too few satellites");
+
+        let mut g = good();
+        g.hdop = 9.9;
+        assert!(!g.fix_quality_ok(4, 2.5), "DOP above threshold");
+    }
+
+    #[test]
+    fn an_absent_dop_is_not_treated_as_a_perfect_one() {
+        // A zero HDOP means the field was never populated, not that the
+        // geometry is flawless. Accepting it would disable the gate
+        // entirely for any source that does not fill the field in.
+        let mut g = good();
+        g.hdop = 0.0;
+        assert!(!g.fix_quality_ok(4, 2.5));
+        // Negative is equally nonsense.
+        g.hdop = -1.0;
+        assert!(!g.fix_quality_ok(4, 2.5));
+    }
+
+    #[test]
+    fn the_threshold_is_exclusive_at_both_ends() {
+        let mut g = good();
+        g.hdop = 2.5;
+        assert!(!g.fix_quality_ok(4, 2.5), "hdop == max must not pass");
+        g.hdop = 2.499;
+        assert!(g.fix_quality_ok(4, 2.5));
+        // min_sats is inclusive: exactly the minimum is acceptable.
+        let mut g = good();
+        g.satellites = 4;
+        assert!(g.fix_quality_ok(4, 2.5));
+    }
+
+    #[test]
+    fn the_default_record_never_passes() {
+        // A GpsData that has never been filled in must not be fusable.
+        // This is the cold-start case: the task holds a default record
+        // until the first sentence lands.
+        assert!(!GpsData::new().fix_quality_ok(4, 2.5));
+    }
+
+
+    // ---- Velocity gate (sAcc) ----
+
+    fn ubx_good() -> GpsData {
+        let mut g = good();
+        g.s_acc_ms = Some(0.08);
+        g.h_acc_m = Some(1.2);
+        g
+    }
+
+    #[test]
+    fn a_confident_velocity_passes() {
+        assert!(ubx_good().velocity_quality_ok(4, 1.0, 2.5));
+    }
+
+    #[test]
+    fn s_acc_overrides_a_flattering_dop() {
+        // The whole point of the change. DOP describes satellite
+        // geometry and cannot see multipath or interference, so a
+        // receiver can report textbook DOP while its Doppler solution is
+        // metres per second wrong. Where sAcc exists it decides.
+        let mut g = ubx_good();
+        g.hdop = 0.9; // geometry looks excellent
+        g.s_acc_ms = Some(4.5); // the receiver knows better
+        assert!(!g.velocity_quality_ok(4, 1.0, 2.5));
+        // ...and the position gate, which only sees DOP, still accepts
+        // it. That asymmetry is intentional: they measure different
+        // things, and velocity now uses the sharper instrument.
+        assert!(g.fix_quality_ok(4, 2.5));
+    }
+
+    #[test]
+    fn an_absent_s_acc_falls_back_to_dop_not_to_pass() {
+        // NMEA has no accuracy sentence. Unknown must mean "use the
+        // weaker test", never "assume good".
+        let mut g = good(); // s_acc_ms is None
+        assert!(g.s_acc_ms.is_none());
+        assert!(g.velocity_quality_ok(4, 1.0, 2.5), "good DOP should pass");
+        g.hdop = 9.9;
+        assert!(!g.velocity_quality_ok(4, 1.0, 2.5), "bad DOP must fail");
+        g.hdop = 0.0;
+        assert!(!g.velocity_quality_ok(4, 1.0, 2.5), "absent DOP must fail too");
+    }
+
+    #[test]
+    fn the_solution_must_exist_before_its_accuracy_matters() {
+        // A tiny sAcc means nothing without a fix behind it.
+        let mut g = ubx_good();
+        g.fix_mode = FixMode::NoFix;
+        assert!(!g.velocity_quality_ok(4, 1.0, 2.5));
+        let mut g = ubx_good();
+        g.fix_mode = FixMode::Fix2D;
+        assert!(!g.velocity_quality_ok(4, 1.0, 2.5));
+        let mut g = ubx_good();
+        g.satellites = 3;
+        assert!(!g.velocity_quality_ok(4, 1.0, 2.5));
+    }
+
+    #[test]
+    fn a_nonsense_s_acc_is_rejected() {
+        let mut g = ubx_good();
+        g.s_acc_ms = Some(-1.0);
+        assert!(!g.velocity_quality_ok(4, 1.0, 2.5), "negative sigma");
+        g.s_acc_ms = Some(f32::NAN);
+        assert!(!g.velocity_quality_ok(4, 1.0, 2.5), "NaN sigma");
+        // The threshold is exclusive.
+        g.s_acc_ms = Some(1.0);
+        assert!(!g.velocity_quality_ok(4, 1.0, 2.5));
+        g.s_acc_ms = Some(0.999);
+        assert!(g.velocity_quality_ok(4, 1.0, 2.5));
+    }
+
+    #[test]
+    fn velocity_sigma_is_clamped_into_the_usable_band() {
+        let mut g = ubx_good();
+
+        // An optimistic receiver cannot claim a near-zero sigma and let
+        // one fix dominate the filter.
+        g.s_acc_ms = Some(0.001);
+        assert!((g.velocity_sigma_ms(0.3, 1.0) - 0.3).abs() < 1e-6);
+
+        // A sigma inside the band is used as reported -- this is the
+        // case that makes the change worth anything.
+        g.s_acc_ms = Some(0.6);
+        assert!((g.velocity_sigma_ms(0.3, 1.0) - 0.6).abs() < 1e-6);
+
+        // At the ceiling an accepted fix still has SOME influence.
+        g.s_acc_ms = Some(5.0);
+        assert!((g.velocity_sigma_ms(0.3, 1.0) - 1.0).abs() < 1e-6);
+
+        // Absent or nonsense falls back to the floor, which is the
+        // behaviour the NMEA path already had.
+        g.s_acc_ms = None;
+        assert!((g.velocity_sigma_ms(0.3, 1.0) - 0.3).abs() < 1e-6);
+        g.s_acc_ms = Some(f32::NAN);
+        assert!((g.velocity_sigma_ms(0.3, 1.0) - 0.3).abs() < 1e-6);
+    }
+
 }

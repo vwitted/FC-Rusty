@@ -1,0 +1,38 @@
+# Fly north at 3 m/s (from t = 5 s) at a held 25 m across a 6 m step at
+# 60 m north (a two-storey building edge). Height above ground drops by
+# 6 m in one sample; altitude must not.
+total_s = 45
+start_alt = 25
+track_vel_ne = [3, 0]
+track_start_s = 5
+terrain.step_n_m = 60
+terrain.step_height_m = 6
+# Realistic sensor floor shared by every scenario: vibration-dominated gyro
+# noise (see sim_sweep NOISE_FLOOR note), a modest gyro bias for the MEKF to
+# learn, and accel white noise.
+seeds = [1, 2, 3, 4]
+gyro.sigma = 1.0
+gyro.bias = [0.5, -0.3, 0.2]
+accel.sigma = 0.5
+# Controller: the GA-fitted rate gains, as in every other scenario.
+ctrl.rate_kp = 0.009
+ctrl.rate_kd = 0.00015
+pos_hold = true
+wind_ned = [2, 1, 0]
+# PTGC-12X, downward, figures from its datasheet: 3 Hz continuous; accuracy
+# +/-0.7 m to 100 m (taken as 2 sigma, as drivers::ptgc12x::sigma_m does);
+# minimum range 5 m; detection rate >= 98 % (2 % dropout); false-alarm
+# rate <= 1 %; measurement time 46-458 ms (0.25 s latency, mid-range).
+range.rate_hz = 3
+range.sigma_abs = 0.35
+range.sigma_prop = 0.0
+range.min_m = 5
+range.max_m = 1200
+range.false_rate = 0.01
+range.dropout = 0.02
+range.latency_s = 0.25
+range.max_tilt_deg = 60
+pass.max_rmse_attitude = 2.0
+pass.max_rmse_altitude = 0.5
+pass.max_overshoot = 0.25
+pass.max_divergence = 0

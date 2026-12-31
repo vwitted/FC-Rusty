@@ -1,25 +1,30 @@
-# Flight Controller Architecture
+# FC-Rusty — Architecture
 
 ## Overview
 
 An Embassy-based async flight controller in Rust, targeting the
-STM32F405 (Cortex-M4F, 168 MHz). The design separates concerns into
-independent async tasks that communicate via lock-free channels.
+**DAKEFPV H743** (STM32H743VIT6, Cortex-M7F @ 480 MHz, 1 MB SRAM).
+The design separates concerns into independent async tasks that
+communicate via lock-free signals. No shared mutable state, no mutexes
+in the hot path.
 
-## Crate / Module Structure
+---
+
+## Module Structure
 
 ```
 fc-firmware/
 ├── Cargo.toml
+├── memory.x                    # Linker script (SRAM1 reserved for DMA buffers)
 ├── src/
 │   ├── main.rs              # Entry point, task spawning, pin assignment
 │   │
 │   ├── drivers/              # Hardware abstraction (one module per device)
 │   │   ├── mod.rs
 │   │   ├── crsf.rs           # CRSF receiver protocol (UART Rx)
-│   │   ├── wt901b.rs         # WitMotion WT901B IMU (UART or I2C)
-│   │   │                     # Provides: accel, gyro, mag, baro, quaternion
-│   │   │                     # Onboard Kalman filter, up to 200 Hz
+│   │   ├── icm42688.rs       # Dual ICM-42688P IMUs (SPI)
+│   │   │                     # Provides raw accel, gyro, temperature
+│   │   │                     # Runs at 8 kHz
 │   │   ├── ublox.rs          # UBlox GPS (UART, UBX binary protocol)
 │   │   └── dshot.rs          # DShot ESC output (Timer + DMA)
 │   │
@@ -27,7 +32,7 @@ fc-firmware/
 │   │   ├── mod.rs
 │   │   ├── types.rs          # Core data types (Attitude, Position, etc.)
 │   │   ├── estimator.rs      # State estimator (initially passthrough from
-│   │   │                     # WitMotion, later own EKF if needed)
+│   │   │                     # internal baro (DPS310), accel (ICM-42688P), MEKF)
 │   │   └── calibration.rs    # Sensor calibration (mag, accel offsets)
 │   │
 │   ├── control/              # The control system
@@ -55,18 +60,34 @@ Each major subsystem runs as an independent async task. Tasks communicate
 via Embassy's `Channel` (MPSC) or `Signal` (latest-value-wins) primitives.
 No shared mutable state, no mutexes in the hot path.
 
+**Executors (2026-11-18).** Two executors. `EXECUTOR_FAST`, an
+`InterruptExecutor` on the DCMI vector at P6, runs the 8 kHz chain:
+`dual_icm_read_task` / `single_icm_read_task`, `mekf_task` and
+`control_loop`. Everything else (`navigation_task` with the MPC solve,
+`pos_kf_task`, GPS, baro/mag, RC, persist, monitor, blink) stays on the
+thread-mode executor and is preempted by the fast chain. DMA and the TIM5
+time driver interrupts are at P0, above the fast executor; the defmt drain
+(USART6) is at P15, below it. Code that masks all interrupts still stalls
+the fast chain: flash program/erase in embassy-stm32, and the logger when
+its ring is full. Every shared static uses `CriticalSectionRawMutex` or an
+atomic, as tasks on different executors require.
+
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │                        SPAWNED TASKS                        │
 ├─────────────────────────────────────────────────────────────┤
 │                                                             │
-│  [imu_task]         Reads WT901B at up to 200 Hz             │
-│       │             Publishes: AttitudeEstimate               │
-│       │             Also provides baro alt + mag heading      │
-│       │             (not every field fresh every packet at     │
-│       │              max rate — driver caches last known)      │
-│       ▼                                                     │
-│  Signal<AttitudeEstimate>                                   │
+│  [dual_icm_task]    Reads ICM-42688P SPI sensors at 8 kHz        │
+│       │             Publishes: RawImu                            │
+│       ▼                                                          │
+│  Signal<RawImu>                                                  │
+│       │                                                          │
+│       ▼                                                          │
+│  [mekf_task]        Kalman filter fuses raw IMU data at 8 kHz    │
+│       │             Publishes: ImuData (fused attitude)          │
+│       ▼                                                          │
+│  Signal<ImuData>                                                 │
+│  Signal<ImuDataForNav>                                           │
 │       │                                                     │
 │       │  ┌──────────┐                                       │
 │       │  │ rc_task   │  Reads CRSF frames from UART Rx      │
@@ -79,17 +100,24 @@ No shared mutable state, no mutexes in the hot path.
 │       │        │                                             │
 │       ▼        ▼                                             │
 │  ┌─────────────────────────┐                                │
-│  │     control_task        │  THE MAIN LOOP                 │
+│  │     navigation_task     │  OUTER LOOP                    │
 │  │                         │                                │
-│  │  1. Read latest state   │  Runs at IMU output rate       │
-│  │  2. Read latest RC      │  or at a fixed tick rate       │
-│  │  3. Mode logic →        │                                │
-│  │     setpoints           │                                │
-│  │  4. MPC solve (if       │                                │
-│  │     outer loop tick)    │                                │
-│  │  5. PID inner loop      │                                │
-│  │  6. Mixer               │                                │
-│  │  7. Write motor cmds    │                                │
+│  │  1. Read ImuDataForNav  │  Runs at 100 Hz                │
+│  │  2. Read RcChannels     │                                │
+│  │  3. Mode logic          │                                │
+│  │  4. PosHold / AltHold   │                                │
+│  │  5. MPC solve           │                                │
+│  └───────────┬─────────────┘                                │
+│              │ Watch<OuterLoopCommand>                      │
+│              ▼                                              │
+│  ┌─────────────────────────┐                                │
+│  │     control_loop        │  FAST INNER LOOP               │
+│  │                         │                                │
+│  │  1. Wait for ImuData    │  Runs at 8 kHz synced to IMU   │
+│  │  2. Read OuterLoopCmd   │                                │
+│  │  3. Rate PID controller │                                │
+│  │  4. Mixer               │                                │
+│  │  5. Write DShot cmds    │                                │
 │  └───────────┬─────────────┘                                │
 │              │                                               │
 │              ▼                                               │
@@ -110,7 +138,7 @@ No shared mutable state, no mutexes in the hot path.
 These flow between tasks via channels/signals:
 
 ```rust
-/// What the IMU/estimator produces (from WT901B)
+/// What the MEKF estimator produces (from ICM-42688P)
 pub struct AttitudeEstimate {
     pub quaternion: [f32; 4],     // Orientation (onboard Kalman fused)
     pub gyro_rates: [f32; 3],    // Angular velocity (rad/s)
@@ -162,62 +190,53 @@ The control loop runs in two layers, which can be in the same task
 but execute at different rates:
 
 ```
-Every IMU sample (~200 Hz from WT901B):
+100 Hz Outer Loop (`navigation_task`):
 ┌─────────────────────────────────────────┐
-│  Read AttitudeEstimate                  │
-│  Read RcChannels                        │
-│  Mode logic → ControlReference          │
+│  Read ImuDataForNav (Signal)            │
+│  Read RcChannels (Signal)               │
+│  Read GPS / PosEstimate                 │
+│  Mode logic → Pos/Alt Hold              │
 │                                         │
-│  if mpc_tick:          (every N-th cycle, e.g. 50 Hz)
-│  │  Build x_ref from ControlReference   │
-│  │  Set initial state from estimate     │
-│  │  mpc.solve() → outer loop setpoints  │
-│  │                                      │
-│  PID inner loop:       (every cycle)    │
-│  │  error = outer_setpoint - gyro_rates │
-│  │  pid_output = pid.update(error, dt)  │
-│  │                                      │
+│  mpc.solve() → rate setpoints           │
+│  Write OuterLoopCommand (Watch)         │
+└─────────────────────────────────────────┘
+
+8 kHz Inner Loop (`control_loop`):
+┌─────────────────────────────────────────┐
+│  Wait for ImuData (Signal)              │
+│  try_get() OuterLoopCommand (Watch)     │
+│                                         │
+│  error = outer_setpoint - gyro_rates    │
+│  pid_output = pid.update(error, dt)     │
+│                                         │
 │  Mixer:                                 │
-│  │  motor_cmds = mix(thrust, pid_out)   │
-│  │                                      │
+│  motor_cmds = mix(thrust, pid_out)      │
+│                                         │
 │  Write DShot commands                   │
 └─────────────────────────────────────────┘
 ```
 
 ## Design Decisions / Open Questions
 
-1. **WT901B as primary IMU**: Gets us flying fast with onboard
-   Kalman-fused attitude. Includes gyro, accel, mag, and baro in
-   one 15mm package. Limits inner loop rate to ~200 Hz. Acceptable
-   for MPC at 50 Hz + simple PID at 200 Hz. At max rate, not all
-   data fields arrive every packet — driver should cache last known
-   values. If we later need faster raw gyro rates, add a dedicated
-   IMU (e.g. ICM-42688) on SPI.
+1. **Using dual IMUs, with barometer, GPS as core inertial sensing**
+   Kalman-fused attitude via MEKF (8 kHz).
+   MPC outer loop runs at 100 Hz, with simple PID inner loop at 8 kHz.
+   This fulfills the original goal to maximize rates on the STM32H7.
+2. **Split inner/outer tasks**: The architecture has transitioned from a single unified control task to a split inner/outer loop. This guarantees the heavy MPC math never stalls the strict 8 kHz PID tracking. Communication uses an `embassy_sync::watch::Watch` to share targets lock-free.
 
-2. **Single control task vs split inner/outer**: Starting with a
-   single task that runs both loops at different rates is simpler.
-   Can split later if needed.
+3. **DShot implementation**: Timer + DMA. Relies heavily on our own implementation for DMA and Timer configuration for H7.
 
-3. **DShot implementation**: Timer + DMA on STM32F405. Well
-   supported in embassy-stm32 — TIM1/TIM2/TIM3/TIM4 all have
-   DMA-capable channels suitable for DShot.
-
-4. **STM32F405 platform**: First-class Embassy support via
-   embassy-stm32. Cortex-M4F at 168 MHz, 192 kB SRAM, 1 MB
-   flash. Proven to run TinyMPC (Crazyflie uses this exact chip).
-   Plenty of UARTs (for CRSF, WT901B, GPS, telemetry), SPI and
-   I2C buses, and timer channels for DShot.
-
-5. **tinympc-rs integration**: Use as a cargo dependency. The
+4. **tinympc-rs integration**: Use as a cargo dependency. The
    vehicle model (A, B matrices) goes in config/vehicle.rs.
    Cost weights (Q, R) go in config/params.rs. MPC wrapper in
    control/mpc.rs handles the solve loop and reference generation.
 
-6. **Arming safety**: Need an arming state machine — disarmed by
+5. **Arming safety**: Need an arming state machine — disarmed by
    default, arm only when throttle low + specific stick gesture
    or switch. All motor output zero when disarmed.
 
-7. **Failsafe**: What happens when RC link is lost? Timer-based
+6. **Failsafe**: What happens when RC link is lost? Timer-based
    detection from CRSF link quality. Options: hold position,
    return to home, or cut motors (configurable).
+
 ```
