@@ -350,6 +350,9 @@ fn tunables() -> Tuning {
     if let Some(v) = env_f32("INDI_YAW_GAIN") {
         t.indi.rate_gain[2] = v;
     }
+    if let Some(v) = env_f32("INDI_INTEGRAL") {
+        t.indi.integral = v;
+    }
     if let Some(v) = env_f32("INDI_SYNC_HZ") {
         t.indi.sync_fc_hz = v;
     }

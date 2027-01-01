@@ -29,6 +29,12 @@ use crate::control::sync_filter::{SyncConfig, SyncFilter};
 pub struct IndiTuning {
     /// Rate error to angular acceleration, 1/s: [roll, pitch, yaw].
     pub rate_gain: [f32; 3],
+    /// Integral of rate error, as a fraction of the proportional term per
+    /// second. Pure INDI has none: it cancels every torque it can measure,
+    /// but a rotor that does not reach the speed asked of it leaves a
+    /// standing rate error. Yaw shows it first, because it turns on small
+    /// differences in speed.
+    pub integral: f32,
     /// Low-pass on angular acceleration and rotor thrust, Hz.
     pub sync_fc_hz: f32,
     /// Notches per rotor, 0 to 2.
@@ -49,6 +55,7 @@ impl IndiTuning {
     /// Weights are those of Sun et al., Table I.
     pub const BASE: IndiTuning = IndiTuning {
         rate_gain: [34.0, 34.0, 12.0],
+        integral: 4.0,
         sync_fc_hz: 20.0,
         notch_harmonics: 1,
         notch_q: 5.0,
@@ -84,9 +91,15 @@ struct ContactDetector {
 }
 
 impl ContactDetector {
-    /// Lift, as a fraction of weight, that means flying.
+    /// Flying needs enough lift and a sign of movement, together: the
+    /// accelerometer away from 1 g, or rotation. Lift is calculated from
+    /// `max_thrust`, and if that is overstated the sum says "flying" while
+    /// the aircraft still stands on the ground. A perfectly still hover is
+    /// left on the ground law, which flies it; the first disturbance ends
+    /// that.
     const LIFT_OFF: f32 = 0.9;
-    const LIFT_OFF_S: f32 = 0.1;
+    const MOVING_G: f32 = 0.07;
+    const LIFT_OFF_S: f32 = 0.05;
     /// Landing needs low commanded thrust, no rotation, and the ground's
     /// reaction on the accelerometer, together and for a while. A fast
     /// descent has the first, never the other two.
@@ -97,7 +110,8 @@ impl ContactDetector {
     fn update(&mut self, weight: f32, lift: f32, x: &IndiInput) -> bool {
         let still = x.rate.iter().all(|r| libm::fabsf(*r) < Self::LANDED_RATE);
         let (changing, hold) = if self.contact {
-            (lift > Self::LIFT_OFF * weight, Self::LIFT_OFF_S)
+            let moving = libm::fabsf(x.specific_force - GRAVITY) > Self::MOVING_G * GRAVITY;
+            (lift > Self::LIFT_OFF * weight && (moving || !still), Self::LIFT_OFF_S)
         } else {
             let supported = x.specific_force > 0.9 * GRAVITY;
             (x.thrust < Self::LANDED * weight && still && supported, Self::LANDED_S)
@@ -128,7 +142,13 @@ pub struct Indi {
     /// Thrust fractions last commanded.
     u: [f32; 4],
     torque: [f32; 3],
+    /// Integral term, as an offset on the rate error, rad/s.
+    integral: [f32; 3],
+    saturated: bool,
 }
+
+/// Bound on the integral term, rad/s (57 deg/s).
+const INTEGRAL_MAX: f32 = 1.0;
 
 impl Indi {
     /// `fs_hz` is the rate `step` is called at; `rotor_loop_tau` the rotor
@@ -148,7 +168,6 @@ impl Indi {
                 g[axis + 1][m] = t[axis];
             }
         }
-        let hover = model.hover_speed();
         Self {
             tuning: *tuning,
             model: *model,
@@ -167,8 +186,10 @@ impl Indi {
             have_last: false,
             elapsed: 0.0,
             count: 0,
-            u: [hover * hover; 4],
+            u: model.hover_speeds().map(|s| s * s),
             torque: [0.0; 3],
+            integral: [0.0; 3],
+            saturated: false,
         }
     }
 
@@ -236,8 +257,18 @@ impl Indi {
                 made[2] += spin_up[m] * speed_dot;
             }
         }
+        for a in 0..3 {
+            if contact {
+                self.integral[a] = 0.0;
+            } else if !self.saturated {
+                let error = x.rate_sp[a] - s.rate[a];
+                self.integral[a] = (self.integral[a] + t.integral * error * self.elapsed)
+                    .clamp(-INTEGRAL_MAX, INTEGRAL_MAX);
+            }
+        }
         let want: [f32; 3] = core::array::from_fn(|a| {
-            let demand = t.rate_gain[a] * (x.rate_sp[a] - s.rate[a]) + x.rate_dot_sp[a];
+            let error = x.rate_sp[a] - s.rate[a] + self.integral[a];
+            let demand = t.rate_gain[a] * error + x.rate_dot_sp[a];
             made[a] + self.model.inertia[a] * (demand - accel[a])
         });
 
@@ -255,6 +286,7 @@ impl Indi {
         // On failure the last good command stands.
         if let Some(a) = allocate(&g, rhs, t.weight, [floor; 4], [1.0; 4], self.u) {
             self.u = a.u;
+            self.saturated = a.saturated.contains(&true);
             self.torque = want;
         }
     }
@@ -267,6 +299,8 @@ impl Indi {
         self.elapsed = 0.0;
         self.count = 0;
         self.torque = [0.0; 3];
+        self.integral = [0.0; 3];
+        self.saturated = false;
     }
 }
 
@@ -464,11 +498,102 @@ mod tests {
             c.in_contact()
         };
         assert!(run(&mut c, resting(0.6, 0.0), 1.0), "idling on the ground");
-        assert!(!run(&mut c, resting(1.1, 0.0), 0.2), "lifted off");
+        assert!(run(&mut c, resting(1.3, 0.0), 1.0), "thrust overstated, not moving yet");
+        let rising = IndiInput { specific_force: 1.1 * GRAVITY, ..resting(1.1, 0.0) };
+        assert!(!run(&mut c, rising, 0.2), "lifted off");
         // Throttle chopped in the air: nothing holds the aircraft up, so the
         // accelerometer reads well under 1 g.
         let falling = IndiInput { specific_force: 3.0, ..resting(0.3, 0.0) };
         assert!(!run(&mut c, falling, 2.0), "descending");
         assert!(run(&mut c, resting(0.3, 0.0), 0.5), "landed");
+    }
+
+    /// A rotor that falls short, or sensors that make the rotors work
+    /// unevenly, must not leave the aircraft turning.
+    #[test]
+    fn a_weak_motor_leaves_no_rate_error() {
+        let p = DEADCAT_7IN;
+        let mut sim = QuadSim::new_hovering(p, 1000.0);
+        let mut esc = EscTelemetry::new(TelemetryFault::NONE, 1);
+        let mut inner = InnerLoop::new(&p, &tuning(), 1.0 / DT);
+        inner.start_airborne();
+        let (mut turned, mut late) = (0.0f32, 0.0f32);
+        for k in 0..24_000 {
+            let imu = sim.read_imu();
+            let out = inner.step(&InnerInput {
+                thrust: p.hover_throttle(),
+                rate_sp_dps: [0.0; 3],
+                gyro_dps: imu.gyro,
+                erpm_period_us: esc.exchange(&p, &sim.rotor_speed),
+                specific_force: 9.81,
+                dt: DT,
+            });
+            let mut motors = out.motors;
+            motors[2] *= 0.8;
+            sim.step(&MotorForces { motors }, DT);
+            turned += sim.state.yaw_rate * DT;
+            if k > 20_000 {
+                late = late.max(rates(&sim).iter().fold(0.0, |a, r| a.max(r.abs())));
+            }
+        }
+        assert!(turned.abs() < 6.0 && late < 1.0, "turned {turned} deg, still {late} deg/s");
+    }
+
+    /// Take-off from a 4 degree slope, throttle rising over `ramp_s`, with
+    /// the attitude loop asking to level. The ground holds the aircraft
+    /// until real lift exceeds weight. Returns the largest tilt, deg, in the
+    /// second after it leaves.
+    fn take_off(thrust_error: f32, ramp_s: f32) -> f32 {
+        let model = DEADCAT_7IN;
+        let truth = Airframe { max_thrust: model.max_thrust * thrust_error, ..model };
+        let mut sim = QuadSim::new(truth, crate::sim::QuadState::hovering(1000.0));
+        sim.set_attitude_deg(4.0, 0.0, 0.0);
+        let mut esc = EscTelemetry::new(TelemetryFault::NONE, 1);
+        let mut inner = InnerLoop::new(&model, &tuning(), 1.0 / DT);
+        let weight = truth.mass * GRAVITY;
+        let (mut left_at, mut worst) = (None, 0.0f32);
+        let steps = ((ramp_s * 2.0 + 1.5) / DT) as usize;
+        for k in 0..steps {
+            let t = k as f32 * DT;
+            let imu = sim.read_imu();
+            let flying = left_at.is_some();
+            let sf = if flying {
+                libm::sqrtf(imu.accel.iter().map(|a| a * a).sum())
+            } else {
+                GRAVITY
+            };
+            let out = inner.step(&InnerInput {
+                thrust: (truth.hover_throttle() * t / ramp_s).min(1.15 * truth.hover_throttle()),
+                rate_sp_dps: [-6.0 * sim.state.roll, -6.0 * sim.state.pitch, 0.0],
+                gyro_dps: imu.gyro,
+                erpm_period_us: esc.exchange(&truth, &sim.rotor_speed),
+                specific_force: sf,
+                dt: DT,
+            });
+            let held = (sim.state.clone(), sim.last_accel_world);
+            sim.step(&MotorForces { motors: out.motors }, DT);
+            let lift: f32 = sim.rotor_speed.iter().map(|s| s * s * truth.max_thrust / 4.0).sum();
+            if left_at.is_none() {
+                if lift > weight {
+                    left_at = Some(t);
+                } else {
+                    (sim.state, sim.last_accel_world) = held;
+                }
+            } else if t < left_at.unwrap() + 1.0 {
+                worst = worst.max(sim.state.roll.abs()).max(sim.state.pitch.abs());
+            }
+        }
+        assert!(left_at.is_some(), "never left the ground");
+        worst
+    }
+
+    #[test]
+    fn takes_off_level_even_with_thrust_misjudged() {
+        for error in [0.6, 0.7, 1.0, 1.2] {
+            for ramp in [0.4, 1.5] {
+                let worst = take_off(error, ramp);
+                assert!(worst < 5.0, "thrust x{error}, {ramp} s: tilted {worst} deg");
+            }
+        }
     }
 }

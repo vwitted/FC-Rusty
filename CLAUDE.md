@@ -29,7 +29,7 @@ interchangeable options in the slots of `src/control/stack.rs`. See
 `PROJECT_STATUS.md` for the full state snapshot.
 
 Control cascade as configured: Position PD (100 Hz) → Attitude MPC
-(100 Hz) → Rate PID (8 kHz) → DShot. PosKF 8-state (GPS + baro + rangefinder + IMU predict)
+(100 Hz) → INDI (2 kHz, filters at 8 kHz) → DShot (8 kHz). PosKF 8-state (GPS + baro + rangefinder + IMU predict)
 at 100 Hz; MEKF attitude at 8 kHz.
 
 ---

@@ -35,9 +35,10 @@ FLAT_MIXER=1             QUAD_X instead of the airframe's own mix matrix
 TUNING=<name>            a fitted set from the airframe's file (sim_sweep)
 INNER=pid|indi           inner loop; ga_tune also takes pid-rotor
 ROTOR_TAU_MS=<ms>        rotor-speed loop under either inner loop, 0 is off
-INDI_GAIN, INDI_YAW_GAIN, INDI_SYNC_HZ    (sim_sweep)
+INDI_GAIN, INDI_YAW_GAIN, INDI_INTEGRAL, INDI_SYNC_HZ    (sim_sweep)
 GA_ROBUST=1              ga_tune: add torque, vibration, telemetry, battery
                          and model-error cases; score chatter and yaw too
+GA_DETAIL=1              with GA_EVAL: print every case's score as CSV
 ```
 
 `inner_compare <tuning>...` flies named sets side by side, then over a grid

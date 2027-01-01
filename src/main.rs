@@ -181,7 +181,7 @@ use estimation::{
 /// The aircraft this build flies.
 const FLIGHT_AIRFRAME: Airframe = airframes::DEADCAT_7IN;
 /// Its controllers and gains.
-const FLIGHT_TUNING: Tuning = Tuning::BASE;
+const FLIGHT_TUNING: Tuning = airframes::deadcat_7in::TUNING_INDI;
 
 const FLIGHT_IMU_FILTER: ImuFilterParams =
     ImuFilterParams { gyro_fc_hz: FLIGHT_TUNING.gyro_fc_hz, ..ImuFilterParams::DEFAULT };

@@ -205,6 +205,14 @@ impl Airframe {
         libm::sqrtf(frac)
     }
 
+    /// Normalised rotor speed of each motor in a balanced hover. Unequal
+    /// when the centre of gravity is not at the motors' centre.
+    pub fn hover_speeds(&self) -> [f32; 4] {
+        let share = self.geometry().mixer().mix.map(|row| row[0]);
+        let scale = libm::sqrtf(4.0 / share.iter().map(|c| c * c).sum::<f32>());
+        share.map(|c| self.hover_speed() * c * scale)
+    }
+
     /// Throttle command that holds hover.
     pub fn hover_throttle(&self) -> f32 {
         self.speed_curve.throttle(self.hover_speed())

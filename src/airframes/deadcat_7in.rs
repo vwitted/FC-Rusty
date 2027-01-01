@@ -104,16 +104,22 @@ pub const TUNING_PID_ROTOR: Tuning = Tuning {
     ..Tuning::BASE
 };
 
-/// INDI, the recommended set: the stiffest of a scan that gave up none of
-/// the sweep's survival envelope. Chosen on that sweep, so without a
-/// holdout.
+/// INDI as flown. From a scan scored on the sweep and on `ga_tune`'s
+/// GA_ROBUST=1 set: the survival envelope of the formula gains, with
+/// settings either side of it that hold up too. Not flown yet.
 pub const TUNING_INDI: Tuning = Tuning {
     gyro_fc_hz: 250.0,
-    indi: IndiTuning { rate_gain: [50.0, 50.0, 12.0], sync_fc_hz: 40.0, ..IndiTuning::BASE },
+    indi: IndiTuning {
+        rate_gain: [45.0, 45.0, 20.0],
+        integral: 4.0,
+        sync_fc_hz: 40.0,
+        ..IndiTuning::BASE
+    },
     ..TUNING_INDI_BASE
 };
 
-/// INDI as `ga_tune` fits it with GA_ROBUST=1. Rejects torque best and
+/// INDI as `ga_tune` fitted it with GA_ROBUST=1, before the integral term
+/// existed. Rejects torque best and
 /// tolerates gyro dropouts and a weak motor least. The search pinned the
 /// yaw gain at its bound of 80, which rests on an estimated rotor inertia;
 /// 34 is used instead.

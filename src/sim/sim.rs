@@ -177,10 +177,9 @@ impl QuadSim {
     /// Create a sim pre-initialised for hover: rotor speed already at the
     /// value that holds altitude, so the first step is an equilibrium.
     pub fn new_hovering(airframe: Airframe, altitude: f32) -> Self {
-        let hover = airframe.hover_speed();
         Self {
             state: QuadState::hovering(altitude),
-            rotor_speed: [hover; 4],
+            rotor_speed: airframe.hover_speeds(),
             airframe,
             wind_ned: [0.0; 3],
             battery: Battery::FULL,

@@ -1,6 +1,6 @@
 # INDI, Flatness Control and Trajectory MPC Implementation Plan
 
-> **Status 2027-01-01:** Tasks 1 and 6-10 done. Task 10's gate is not met, so INDI is available but not selected; see `docs/2027-01-01-inner-loop-comparison.md`. Task 11 is done except the split into separate rate and DShot tasks, which waits for Task 2's timing. Controllers are interchangeable options (section 3a), and PID and the attitude MPC stay available in firmware.
+> **Status 2027-01-01:** Tasks 1 and 6-10 done. Task 10's gate is not met on torque-step peak; the user selected INDI on overall judgement. See `docs/2027-01-01-inner-loop-comparison.md`. Task 11 is done except the split into separate rate and DShot tasks, which waits for Task 2's timing. Controllers are interchangeable options (section 3a), and PID and the attitude MPC stay available in firmware.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

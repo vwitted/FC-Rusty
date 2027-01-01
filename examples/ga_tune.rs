@@ -106,7 +106,7 @@ const PID_GENES: [Gene; 7] = [
 
 const ROTOR_GENE: Gene = gene!("rotor_tau", 0.006, 0.05, rotor_tau_s);
 
-const INDI_GENES: [Gene; 5] = [
+const INDI_GENES: [Gene; 6] = [
     Gene {
         name: "gain",
         lo: 5.0,
@@ -115,6 +115,7 @@ const INDI_GENES: [Gene; 5] = [
         set: |t, v| (t.indi.rate_gain[0], t.indi.rate_gain[1]) = (v, v),
     },
     gene!("yaw_gain", 2.0, 80.0, indi.rate_gain[2]),
+    gene!("integral", 0.5, 40.0, indi.integral),
     gene!("sync_fc", 6.0, 150.0, indi.sync_fc_hz),
     gene!("gyro_fc", 40.0, 2000.0, gyro_fc_hz),
     ROTOR_GENE,
@@ -204,6 +205,50 @@ fn upset(roll0_deg: f32, deg: Degradation, seed: u64) -> Case {
 }
 
 impl Case {
+    /// What makes this case different, without commas.
+    fn label(&self) -> String {
+        let (g, c) = (&self.deg.gyro, &self.conditions);
+        let mut l = Vec::new();
+        if g.sigma > 0.0 {
+            l.push(format!("gyro noise {}", g.sigma));
+        }
+        if g.vib_amplitude > 0.0 {
+            l.push(format!("vibration {} dps at {} Hz", g.vib_amplitude, g.vib_hz));
+        }
+        if self.deg.motor_scale != [1.0; 4] {
+            l.push(format!("weak motor {:?}", self.deg.motor_scale).replace(',', ""));
+        }
+        if self.roll0_deg != 0.0 {
+            l.push(format!("upset {}", self.roll0_deg));
+        }
+        if self.cmd != AttitudeStep::NONE {
+            l.push(format!("roll step {}", self.cmd.roll_deg));
+        }
+        if c.torque_step.0.is_finite() {
+            let axis = (0..3).find(|&i| c.torque_step.1[i] != 0.0).unwrap_or(0);
+            l.push(format!("torque step {}", ["roll", "pitch", "yaw"][axis]));
+        }
+        if c.vibration != RotorVibration::OFF {
+            l.push("rotor vibration".into());
+        }
+        if c.telemetry != TelemetryFault::NONE {
+            l.push(match c.telemetry.dead {
+                Some(m) => format!("telemetry dead M{}", m + 1),
+                None => format!("telemetry loss {}", c.telemetry.loss),
+            });
+        }
+        if c.prop_scale != [1.0; 4] {
+            l.push("damaged prop".into());
+        }
+        if c.battery != Battery::FULL {
+            l.push("low battery".into());
+        }
+        if self.truth != (1.0, 1.0) {
+            l.push(format!("inertia x{} thrust x{}", self.truth.0, self.truth.1));
+        }
+        if l.is_empty() { "clean".into() } else { l.join(" + ") }
+    }
+
     /// This case's harness config: the shared one with the per-case
     /// command, upset and altitude applied.
     fn cfg(&self, h: &HarnessCfg) -> HarnessCfg {
@@ -405,28 +450,39 @@ fn is_robust() -> bool {
 }
 
 fn evaluate(h: &HarnessCfg, tun: &Tuning, cases: &[Case]) -> f64 {
-    let robust = is_robust();
-    let mut total = 0.0;
+    cases.iter().map(|c| score(h, tun, c).0).sum::<f64>() / cases.len() as f64
+}
+
+/// One case's contribution to the fitness, and the flight behind it.
+fn score(h: &HarnessCfg, tun: &Tuning, c: &Case) -> (f64, Metrics) {
+    let m = run_case(&c.cfg(h), tun, c.deg, c.seed, None);
+    let cost = cost(&m, h.total_s);
+    let s = if !is_robust() {
+        cost
+    } else if m.failed_at.is_some() {
+        20.0 + cost / 1000.0
+    } else {
+        // The logarithm gives every case a say. A plain mean is mostly
+        // the upset recoveries, whose error is a hundred times larger
+        // however well they go, and it bought them with a rotor loop
+        // and gains no ESC would survive. Chatter is charged for the
+        // same reason: 1 % of full throttle costs as much as a degree
+        // of peak error. Yaw counts at a tenth of roll and pitch; left
+        // out, the search sets the yaw gains to their floors.
+        (1.0 + cost + (m.chatter / 0.003 + m.yaw_rms / 0.5) as f64).ln()
+    };
+    (s, m)
+}
+
+/// GA_DETAIL=1 with GA_EVAL: one CSV line per case.
+fn print_detail(h: &HarnessCfg, tun: &Tuning, set: &str, cases: &[Case]) {
     for c in cases {
-        let hc = c.cfg(h);
-        let m = run_case(&hc, tun, c.deg, c.seed, None);
-        let cost = cost(&m, h.total_s);
-        total += if !robust {
-            cost
-        } else if m.failed_at.is_some() {
-            20.0 + cost / 1000.0
-        } else {
-            // The logarithm gives every case a say. A plain mean is mostly
-            // the upset recoveries, whose error is a hundred times larger
-            // however well they go, and it bought them with a rotor loop
-            // and gains no ESC would survive. Chatter is charged for the
-            // same reason: 1 % of full throttle costs as much as a degree
-            // of peak error. Yaw counts at a tenth of roll and pitch; left
-            // out, the search sets the yaw gains to their floors.
-            (1.0 + cost + (m.chatter / 0.003 + m.yaw_rms / 0.5) as f64).ln()
-        };
+        let (s, m) = score(h, tun, c);
+        println!(
+            "CASE,{set},{},{},{s:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
+            c.label(), c.seed, m.att_rms, m.att_max, m.alt_rms, m.air_frac, m.chatter, m.yaw_rms
+        );
     }
-    total / cases.len() as f64
 }
 
 /// How many of `cases` this genome actually completes. Reported alongside
@@ -551,6 +607,11 @@ fn main() {
             (g.set)(&mut t, v);
         }
         let (tr, ho) = (training_set(&h), holdout_set(&h));
+        if std::env::var("GA_DETAIL").is_ok() {
+            println!("CASE,set,case,seed,score,att_rms,att_max,alt_rms,rail,chatter,yaw_rms");
+            print_detail(&h, &t, "train", &tr);
+            print_detail(&h, &t, "holdout", &ho);
+        }
         println!("GA_EVAL  train {:8.2} ({}/{})   holdout {:8.2} ({}/{})",
                  evaluate(&h, &t, &tr), survived(&h, &t, &tr), tr.len(),
                  evaluate(&h, &t, &ho), survived(&h, &t, &ho), ho.len());

@@ -387,7 +387,7 @@ impl InnerLoop {
 
     /// Begin in flight with the rotors at hover. For sim runs.
     pub fn start_airborne(&mut self) {
-        self.rotors.commanded([self.model.hover_speed(); 4]);
+        self.rotors.commanded(self.model.hover_speeds());
         if let InnerController::Indi(c) = &mut self.controller {
             c.start_airborne();
         }
