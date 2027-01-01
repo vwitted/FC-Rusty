@@ -4,6 +4,7 @@
 //! `logs/plant_capture/plant-fit_20260914-075800.log`.
 
 use crate::airframe::{Airframe, Source, Sources, SpeedCurve};
+use crate::control::indi::IndiTuning;
 use crate::control::pid::{PidGains, PidLimits};
 use crate::control::stack::{InnerKind, PidTuning, Stack, Tuning};
 
@@ -89,8 +90,49 @@ pub const TUNING_INDI_BASE: Tuning = Tuning {
     ..Tuning::BASE
 };
 
+/// PID over the rotor-speed loop, fitted 2027-01-01 with GA_ROBUST=1.
+/// Not flown. Record: docs/2027-01-01-inner-loop-comparison.md.
+pub const TUNING_PID_ROTOR: Tuning = Tuning {
+    gyro_fc_hz: 1851.5,
+    rotor_tau_s: 0.0264,
+    pid: PidTuning {
+        rate: PidGains { kp: 0.000805, ki: 0.05, kd: 0.000047 },
+        yaw: PidGains { kp: 0.003239, ki: 0.03156, kd: 0.0 },
+        limits: PidLimits { integral_max: 0.3, output_max: 0.5, d_lpf_tau_s: 0.02735 },
+        geometry_mixer: true,
+    },
+    ..Tuning::BASE
+};
+
+/// INDI, the recommended set: the stiffest of a scan that gave up none of
+/// the sweep's survival envelope. Chosen on that sweep, so without a
+/// holdout.
+pub const TUNING_INDI: Tuning = Tuning {
+    gyro_fc_hz: 250.0,
+    indi: IndiTuning { rate_gain: [50.0, 50.0, 12.0], sync_fc_hz: 40.0, ..IndiTuning::BASE },
+    ..TUNING_INDI_BASE
+};
+
+/// INDI as `ga_tune` fits it with GA_ROBUST=1. Rejects torque best and
+/// tolerates gyro dropouts and a weak motor least. The search pinned the
+/// yaw gain at its bound of 80, which rests on an estimated rotor inertia;
+/// 34 is used instead.
+pub const TUNING_INDI_STIFF: Tuning = Tuning {
+    gyro_fc_hz: 1686.8,
+    rotor_tau_s: 0.01546,
+    indi: IndiTuning {
+        rate_gain: [126.3, 126.3, 34.0],
+        sync_fc_hz: 97.3,
+        ..IndiTuning::BASE
+    },
+    ..TUNING_INDI_BASE
+};
+
 /// Selectable by name in the sim tools.
 pub const TUNINGS: &[(&str, Tuning)] = &[
     ("ga_v2", TUNING_GA_V2),
+    ("pid_rotor", TUNING_PID_ROTOR),
     ("indi_base", TUNING_INDI_BASE),
+    ("indi", TUNING_INDI),
+    ("indi_stiff", TUNING_INDI_STIFF),
 ];

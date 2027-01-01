@@ -32,7 +32,19 @@ PLANT_MASS, PLANT_THRUST, PLANT_INERTIA, PLANT_ARM, PLANT_TAU, PLANT_WIND
 MODEL_MASS, MODEL_THRUST change only what the controllers believe
 FLAT_MIXER=1             QUAD_X instead of the airframe's own mix matrix
 --pid                    angle-P in the attitude slot instead of the MPC
+TUNING=<name>            a fitted set from the airframe's file (sim_sweep)
+INNER=pid|indi           inner loop; ga_tune also takes pid-rotor
+ROTOR_TAU_MS=<ms>        rotor-speed loop under either inner loop, 0 is off
+INDI_GAIN, INDI_YAW_GAIN, INDI_SYNC_HZ    (sim_sweep)
+GA_ROBUST=1              ga_tune: add torque, vibration, telemetry, battery
+                         and model-error cases; score chatter and yaw too
 ```
+
+`inner_compare <tuning>...` flies named sets side by side, then over a grid
+of model errors. `sim_eval --airframe <name> --tuning <name>` runs the
+estimator scenarios with one.
+
+
 ga_tune reads PLANT, PLANT_THRUST, PLANT_INERTIA and FLAT_MIXER. A sim-eval
 scenario selects with `airframe = "<name>"`.
 

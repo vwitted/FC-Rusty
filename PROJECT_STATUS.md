@@ -241,11 +241,26 @@ d`).
    values. Both committed sim baselines are unchanged.
    Firmware behaviour changes: the mixer is derived from the deadcat
    geometry instead of `QUAD_X` (rear motors carry more collective), and
-   hover throttle is derived (0.271) instead of the literal 0.294, which
-   came from the 5in figures. 0.271 rests on the 100 N datasheet thrust.
+   hover throttle is derived instead of the literal 0.294, which came from
+   the 5in figures. Since item 8 it includes the measured throttle curve
+   and is 0.215. **It rests on the 100 N datasheet thrust.** 70 N, which
+   the bench speeds suggest, gives 0.268. `FailsafeBlind` commands 90 % of
+   hover, so an understated hover makes it fall rather than descend.
+   Measure thrust before flight.
    Gains are unchanged: still the ones item 3 reports as limit-cycling.
    `airframes::deadcat_7in::TUNING_GA_V2` holds the fitted set; selecting
    it is one line in `main.rs`.
+
+8. **Rotor-level sim and INDI (2027-01-01). Host-tested; not
+   bench-tested; not selected.** The sim models per-motor lag, the measured
+   throttle curve, rotor inertia, battery sag, prop wash, rotor-borne
+   vibration, and ESC telemetry with delay and loss. INDI
+   (`control/indi.rs`) and a rotor-speed loop (`control/rotor.rs`) are
+   options in `Tuning`. Firmware still flies PID on the item 3 gains,
+   which lose this airframe in every `sim-eval` scenario.
+   Comparison: docs/2027-01-01-inner-loop-comparison.md.
+   To bench-check: the `control loop` line now reports `step max`, the
+   longest inner-loop step; `missed` must stay 0.
 
 ## ****Alpha Complete 03-05-2026****
 
@@ -460,6 +475,8 @@ All host-tested (`cargo test --lib --no-default-features --target x86_64-unknown
 | Module           | File                     | Description                                                   |
 |------------------|--------------------------|---------------------------------------------------------------|
 | Control stack    | `control/stack.rs`       | Slots (attitude, inner), `Tuning`, and the one cascade firmware and sims share |
+| INDI             | `control/indi.rs`, `allocation.rs`, `sync_filter.rs` | Angular-acceleration loop, constrained allocation, matched filters. Option, not selected |
+| Rotor speed      | `control/rotor.rs`       | Speed from eRPM or model; optional speed loop |
 | Airframes        | `airframe.rs`, `airframes/` | Physical figures with their sources; mixer and hover throttle derived |
 | Rate PID         | `control/pid.rs`         | 3-axis, derivative-on-measurement, D-term LPF, anti-windup   |
 | Attitude MPC     | `control/mpc.rs`         | 6-state roll/pitch/yaw+rates, tinympc ADMM, 100 Hz           |

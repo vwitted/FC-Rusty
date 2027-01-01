@@ -33,7 +33,6 @@
 // tuner in ga_tune.rs drive ONE implementation. Two copies would drift, and
 // a tuner optimising a subtly different plant than the sweep reports on is
 // worse than no tuner.
-use fc_rusty::imu_filter::ImuFilterParams;
 use fc_rusty::sim::degrade::{ChannelFault, Degradation};
 use fc_rusty::sim::dual_imu::{DualImuConfig, ImuFault};
 use fc_rusty::sim::harness::{
@@ -270,9 +269,15 @@ fn harness_cfg(cfg: &Degradation, r: Rates, dual: bool) -> (HarnessCfg, Tuning) 
 /// The firmware's own values, with GYRO_LPF_HZ overriding the cutoff for
 /// diagnosis, and --nofilter removing the filter entirely.
 fn tunables() -> Tuning {
-    let mut t = Tuning::BASE;
-    t.gyro_fc_hz = std::env::var("GYRO_LPF_HZ").ok().and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| ImuFilterParams::default().gyro_fc_hz);
+    // TUNING=<name> starts from one of the airframe's fitted sets; the
+    // variables below then override it.
+    let name = std::env::var("TUNING").unwrap_or_else(|_| "base".into());
+    let plant = plant_params();
+    let mut t = airframes::tuning(&plant, &name)
+        .unwrap_or_else(|| panic!("TUNING={name}: {} has no such tuning", plant.name));
+    if let Some(v) = env_f32("GYRO_LPF_HZ") {
+        t.gyro_fc_hz = v;
+    }
     if std::env::args().any(|a| a == "--nofilter") {
         t.gyro_fc_hz = 0.0;
     }

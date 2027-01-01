@@ -62,8 +62,9 @@ fc-firmware/
   settings for all of them. Belongs to one airframe and one combination.
 - `OuterLoop` (100 Hz, `navigation_task`): mode logic, altitude and position
   hold, attitude slot (MPC or angle-P). Outputs thrust and rate setpoints.
-- `InnerLoop` (8 kHz, `control_loop`): inner slot (PID and mixer). Outputs
-  motor commands.
+- `InnerLoop` (8 kHz, `control_loop`): inner slot (PID and mixer, or INDI
+  and constrained allocation), then the rotor-speed loop if enabled.
+  Outputs motor commands. Takes the previous frame's eRPM.
 
 `sim/harness.rs` and `sim/est_eval.rs` run the same two types.
 

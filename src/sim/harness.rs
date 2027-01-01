@@ -978,13 +978,15 @@ mod tests {
         }
     }
 
-    /// The real airframe flies in the sim on the gains fitted to it.
+    /// The real airframe flies in the sim on every set fitted to it.
     #[test]
-    fn deadcat_flies_on_its_fitted_tuning() {
-        use crate::airframes::{deadcat_7in::TUNING_GA_V2, DEADCAT_7IN};
+    fn deadcat_flies_on_its_fitted_tunings() {
+        use crate::airframes::{deadcat_7in::TUNINGS, DEADCAT_7IN};
         let h = HarnessCfg { total_s: 6.0, pos_hold: true, ..HarnessCfg::firmware_rates(DEADCAT_7IN) };
-        let m = run_case(&h, &TUNING_GA_V2, Degradation::none(), 1, None);
-        assert!(m.failed_at.is_none() && m.att_rms < 2.0, "{m:?}");
+        for (name, t) in TUNINGS {
+            let m = run_case(&h, t, Degradation::none(), 1, None);
+            assert!(m.failed_at.is_none() && m.att_rms < 2.0, "{name}: {m:?}");
+        }
     }
 
     fn indi(t: Tuning) -> Tuning {

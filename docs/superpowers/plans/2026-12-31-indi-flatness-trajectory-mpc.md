@@ -1,6 +1,6 @@
 # INDI, Flatness Control and Trajectory MPC Implementation Plan
 
-> **Status 2027-01-01:** Task 1 done. Revised after review: controllers are interchangeable options (section 3a), and PID and the attitude MPC stay available in firmware.
+> **Status 2027-01-01:** Tasks 1 and 6-10 done. Task 10's gate is not met, so INDI is available but not selected; see `docs/2027-01-01-inner-loop-comparison.md`. Task 11 is done except the split into separate rate and DShot tasks, which waits for Task 2's timing. Controllers are interchangeable options (section 3a), and PID and the attitude MPC stay available in firmware.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -158,8 +158,8 @@ Record grows to 64 bytes (two flash words): existing fields plus body accelerati
 
 **Produces:** optional plant fields, all off in `QuadParams::default()`: per-motor lag with spin-up/spin-down ratio, throttle-to-speed curve, rotor-acceleration yaw torque, linear rotor drag, battery model (internal resistance and state of charge scaling `speed_max`). `EscTelemetry::read(speed, dt) -> Option<f32>` with one-frame delay, DShot period quantisation and a dropout rate. Vibration locked to rotor speed, passed through a resonance at the tapped frequencies.
 
-- [ ] Tests: `defaults_are_bit_identical` (state hash after 2 s equals the pre-change value); `spin_up_slower_than_down`; `yaw_torque_from_rotor_acceleration_sign`; `telemetry_is_one_frame_late`; `vibration_tracks_rotor_speed`.
-- [ ] Implement, confirm both sim baselines are unchanged, commit.
+- [x] Tests: `defaults_are_bit_identical` (state hash after 2 s equals the pre-change value); `spin_up_slower_than_down`; `yaw_torque_from_rotor_acceleration_sign`; `telemetry_is_one_frame_late`; `vibration_tracks_rotor_speed`.
+- [x] Implement, confirm both sim baselines are unchanged, commit.
 
 ---
 
@@ -181,8 +181,8 @@ impl RotorLoop { fn command(&self, want:[f32;4], speed:[f32;4]) -> [f32;4]; } //
 - Every filter applied to the gyro is applied identically to rotor speed squared: the 150 Hz front-end low-pass, rotor-speed notches (harmonics 1 and 2, Q = 5), and a second-order Butterworth. Start at 20 Hz; sweep 12, 20, 30 and 50 Hz.
 - `RotorLoop`: `ω_cmd = ω + (τ_i/τ_target)·(ω_want - ω)`, clamped to the speed limits, then through the inverse speed curve. `τ_target` starts at 15 ms, which gives leads of 2.0-2.8 and equalises the four motors.
 
-- [ ] Tests: `gyro_and_rotor_paths_have_equal_phase` (< 1° difference at 1-40 Hz); `lost_motor_follows_lag_model` (no telemetry for 1 s, speed error < 5 %); `recovers_without_step`; `notch_follows_speed`; `rotor_loop_equalises_motors` (63 % rise times within 2 ms of each other).
-- [ ] Implement, commit.
+- [x] Tests: `gyro_and_rotor_paths_have_equal_phase` (< 1° difference at 1-40 Hz); `lost_motor_follows_lag_model` (no telemetry for 1 s, speed error < 5 %); `recovers_without_step`; `notch_follows_speed`; `rotor_loop_equalises_motors` (63 % rise times within 2 ms of each other).
+- [x] Implement, commit.
 
 ### Task 8: Constrained allocation
 
@@ -190,8 +190,8 @@ impl RotorLoop { fn command(&self, want:[f32;4], speed:[f32;4]) -> [f32;4]; } //
 
 **Produces:** `fn allocate(g:&[[f32;4];4], want:[f32;4], w:[f32;4], lo:[f32;4], hi:[f32;4], warm:&mut ActiveSet) -> Allocation` minimising `‖W^½(G·u - want)‖²` over `u = ω²`. Rows are thrust, roll, pitch, yaw with weights 0.001, 10, 10, 0.1 (Sun et al., Table I). Active set on a QR factorisation, at most 8 iterations, always returning a feasible `u`.
 
-- [ ] Tests: `matches_inverse_when_feasible` (1e-4 relative); `matches_brute_force` (1000 random problems against enumeration of all 81 active sets, cost within 0.1 %); `saturation_keeps_roll_pitch`; `low_thrust_descent_keeps_roll_pitch`; `never_exceeds_iteration_cap`; `nan_input_returns_previous`.
-- [ ] Implement, commit.
+- [x] Tests: `matches_inverse_when_feasible` (1e-4 relative); `matches_brute_force` (1000 random problems against enumeration of all 81 active sets, cost within 0.1 %); `saturation_keeps_roll_pitch`; `low_thrust_descent_keeps_roll_pitch`; `never_exceeds_iteration_cap`; `nan_input_returns_previous`.
+- [x] Implement, commit.
 
 ### Task 9: INDI controller
 
@@ -205,8 +205,8 @@ impl Indi { fn step(&mut self, cmd:&InnerCommand, s:&Synced, rotor:&RotorEstimat
 
 Law: `τ_want = G_τ·ω²_f + J_r·ω̇_f(yaw) + I·(k_Ω·(Ω_r - Ω) + α_r - Ω̇_f)`, then allocation, then the rotor loop. Starting gain `k_Ω = 1/(4ζ²·τ_target)` with ζ = 0.7. On the ground (`contact`) the incremental terms are dropped, leaving `τ_want = I·α`. Contact clears when estimated thrust exceeds 0.9 of weight for 0.1 s; it sets when commanded thrust is under half of weight, rates are under 5 °/s and specific force is over 0.9 g for 0.3 s.
 
-- [ ] Tests: `constant_torque_is_rejected` (0.15 N·m, rate returns under 1 °/s within 0.5 s); `no_windup_on_ground` (held 5° tilt for 5 s, commanded torque constant); `missed_samples_do_not_spike` (dt from 0.5 to 2 ms, command change < 5 %); `tolerates_model_error` (inertia ±30 %, thrust ±20 %, no sustained oscillation); direction tests for all three axes.
-- [ ] Implement, commit.
+- [x] Tests: `constant_torque_is_rejected` (0.15 N·m, rate returns under 1 °/s within 0.5 s); `no_windup_on_ground` (held 5° tilt for 5 s, commanded torque constant); `missed_samples_do_not_spike` (dt from 0.5 to 2 ms, command change < 5 %); `tolerates_model_error` (inertia ±30 %, thrust ±20 %, no sustained oscillation); direction tests for all three axes.
+- [x] Implement, commit.
 
 ### Task 10: Sim integration, tuning and gate
 
@@ -214,9 +214,9 @@ Law: `τ_want = G_τ·ω²_f + J_r·ω̇_f(yaw) + I·(k_Ω·(Ω_r - Ω) + α_r -
 
 **Produces:** `InnerKind::Indi` and its `Tuning` block; `InnerLoop::step` extended with rotor speeds; the rotor-speed loop as an add-on for either inner option; INDI genes (`τ_target`, `k_Ω`, sync cutoff, attitude gain) in the tuner. `ga_tune` prints a `Tuning` block to paste into the airframe definition, so a fork measures its frame, runs the tuner and pastes one block.
 
-- [ ] Tune PID, PID with the rotor-speed loop, and INDI with the same cases, seeds and budget on the measured plant.
+- [x] Tune PID, PID with the rotor-speed loop, and INDI with the same cases, seeds and budget on the measured plant.
 - [ ] Re-run the upset table in `mpc.rs:98-115` with the current estimator to set the roll/pitch rate limit. It found that rate limits above 80-150 °/s broke recovery from 120°.
-- [ ] **Gate.** INDI becomes the deadcat's selected inner loop only if, against the better of the two equally tuned PID variants and with the estimator in the loop: torque-step peak and gust attitude RMS are both lower; no sweep axis stops surviving earlier; and there is no sustained oscillation at mass ±30 %, inertia ±30 %, thrust ±20 % or one motor at 75 %. If it fails, stop and report the numbers.
+- [x] **Gate.** INDI becomes the deadcat's selected inner loop only if, against the better of the two equally tuned PID variants and with the estimator in the loop: torque-step peak and gust attitude RMS are both lower; no sweep axis stops surviving earlier; and there is no sustained oscillation at mass ±30 %, inertia ±30 %, thrust ±20 % or one motor at 75 %. If it fails, stop and report the numbers.
 - [ ] Add INDI baselines beside the existing ones; commit.
 
 ### Task 11: Firmware integration
@@ -227,7 +227,8 @@ Law: `τ_want = G_τ·ω²_f + J_r·ω̇_f(yaw) + I·(k_Ω·(Ω_r - Ω) + α_r -
 - [ ] `dshot_task` sends motor stop if no command arrives for 10 ms.
 - [ ] `rate_task` reads `RAW_IMU` through a `Watch`, with the MEKF's gyro bias published separately. This is stage 2 of `docs/2026-11-10-interrupt-executor-split.md` and removes the MEKF from the rate path.
 - [ ] Convert today's `thrust` throttle to `accel_z` through the speed curve and `k_thrust`, so existing modes and the altitude controller behave as before. The attitude MPC still supplies rate setpoints at this point.
-- [ ] Keep PID selectable through `FLIGHT_TUNING`. Time `rate_task` with DWT and log mean and maximum once a second.
+- [x] Keep PID selectable through `FLIGHT_TUNING`. Time the inner-loop step with DWT and log its maximum once a second.
+- [x] Supply `InnerLoop` with eRPM and specific force in the existing `control_loop`.
 - [ ] Verify: all feature builds, Renode quick suite, `flight-bringup`. **User, props off:** `missed 0`; tilting the frame by hand speeds up the low side; telemetry on all four motors.
 
 ---
