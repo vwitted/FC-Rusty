@@ -3,7 +3,7 @@
 Simulation only. Airframe `deadcat_7in`, whose thrust and inertia are not
 measured. Nothing here has flown.
 
-**Decision:** the firmware flies INDI (`TUNING_INDI`), chosen by the user.
+**Decision:** the firmware flies INDI, chosen by the user.
 The plan's gate asked for a lower torque-step peak than the best PID. INDI
 does not have one; it was judged the better choice on the whole.
 
@@ -84,6 +84,33 @@ The first INDI fit scored 3.30. The case list showed why:
   Without that, a low battery left a standing 3 degree tilt.
 - INDI pitches on large throttle steps. At 90 % collective the rotor loop has
   no headroom left to equalise the slower front motors.
+
+## Attitude law above INDI
+
+Added the same day. `indi` against `indi_tilt`, which the firmware now flies
+(tilt gain 8 1/s, rate limit 120 deg/s).
+
+| | attitude MPC | tilt-prioritised |
+|---|---|---|
+| 20 deg roll, 90 % rise, s | 1.76 | 0.27 |
+| Sweep failures of 664 | 16 | 8 (dead motor only) |
+| Upside-down start | lost in 100 m | recovers in 1.3 s, 29 m lost |
+| Torque step 30 rad/s², peak deg | 0.70 | 0.87 |
+| Hold in 15 m/s wind, attitude RMS deg | 2.56 | 0.90 |
+| `airmode_transitions`, tilt-estimate RMS deg | 1.40 | 1.93 |
+| `accel_saturation`, tilt-estimate RMS deg | 2.52 | 4.21 |
+
+The last two rows use 16 seeds. Both are the estimator's. In the first the
+aircraft now reaches the +/-40 degree reversals it used to fall short of, and
+the error grows with the rate limit (3.13 at 200 deg/s). In the second, closing the
+loop on true attitude gives 0.48 degrees under either law: 20 g of vibration
+clips the accelerometer and the position loop then follows the biased
+estimate. The scenario's limit is 3.0, so it fails with this set. The PID
+sets fail it too, at 6.2-6.7.
+
+The MPC is slow because of its weights, not its horizon. Its terminal cost is
+already the infinite-horizon LQR cost, so away from its limits it is an LQR
+with a gain of 2.0 1/s. Its rate command is also limited to 40 deg/s.
 
 ## Limits
 

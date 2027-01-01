@@ -33,6 +33,8 @@ MODEL_MASS, MODEL_THRUST change only what the controllers believe
 FLAT_MIXER=1             QUAD_X instead of the airframe's own mix matrix
 --pid                    angle-P in the attitude slot instead of the MPC
 TUNING=<name>            a fitted set from the airframe's file (sim_sweep)
+ATTITUDE=mpc|angle-p|tilt    attitude law (sim_sweep; ga_tune takes tilt only)
+TILT_GAIN, TILT_YAW_GAIN, TILT_RATE_DPS    (sim_sweep)
 INNER=pid|indi           inner loop; ga_tune also takes pid-rotor
 ROTOR_TAU_MS=<ms>        rotor-speed loop under either inner loop, 0 is off
 INDI_GAIN, INDI_YAW_GAIN, INDI_INTEGRAL, INDI_SYNC_HZ    (sim_sweep)

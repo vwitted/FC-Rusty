@@ -328,6 +328,24 @@ fn tunables() -> Tuning {
     if std::env::var("FLAT_MIXER").is_ok() {
         t.pid.geometry_mixer = false;
     }
+    // ATTITUDE=tilt flies the tilt-prioritised law.
+    if let Ok(v) = std::env::var("ATTITUDE") {
+        t.stack.attitude = match v.as_str() {
+            "mpc" => AttitudeKind::Mpc,
+            "angle-p" => AttitudeKind::AngleP,
+            "tilt" => AttitudeKind::TiltPriority,
+            _ => panic!("ATTITUDE={v}: expected mpc, angle-p or tilt"),
+        };
+    }
+    if let Some(v) = env_f32("TILT_GAIN") {
+        t.tilt.tilt_gain = v;
+    }
+    if let Some(v) = env_f32("TILT_YAW_GAIN") {
+        t.tilt.yaw_gain = v;
+    }
+    if let Some(v) = env_f32("TILT_RATE_DPS") {
+        t.tilt.max_tilt_rate = v.to_radians();
+    }
     // INNER=indi flies INDI. ROTOR_TAU_MS turns the rotor-speed loop on, for
     // either inner option; INDI defaults to 15.
     if let Ok(v) = std::env::var("INNER") {

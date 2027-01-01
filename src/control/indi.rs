@@ -308,7 +308,7 @@ impl Indi {
 mod tests {
     use super::*;
     use crate::airframes::DEADCAT_7IN;
-    use crate::control::stack::{InnerInput, InnerKind, InnerLoop, Stack, Tuning};
+    use crate::control::stack::{InnerInput, InnerKind, InnerLoop, Setpoint, Stack, Tuning};
     use crate::sim::conditions::{EscTelemetry, TelemetryFault};
     use crate::sim::{MotorForces, QuadSim};
 
@@ -352,7 +352,8 @@ mod tests {
             motors = inner
                 .step(&InnerInput {
                     thrust: model.hover_throttle(),
-                    rate_sp_dps: rate_sp,
+                    setpoint: Setpoint::Rate(rate_sp),
+                    attitude: [1.0, 0.0, 0.0, 0.0],
                     gyro_dps: imu.gyro,
                     erpm_period_us: esc.exchange(&truth, &sim.rotor_speed),
                     specific_force: 9.81,
@@ -522,7 +523,8 @@ mod tests {
             let imu = sim.read_imu();
             let out = inner.step(&InnerInput {
                 thrust: p.hover_throttle(),
-                rate_sp_dps: [0.0; 3],
+                setpoint: Setpoint::Rate([0.0; 3]),
+                attitude: [1.0, 0.0, 0.0, 0.0],
                 gyro_dps: imu.gyro,
                 erpm_period_us: esc.exchange(&p, &sim.rotor_speed),
                 specific_force: 9.81,
@@ -564,7 +566,8 @@ mod tests {
             };
             let out = inner.step(&InnerInput {
                 thrust: (truth.hover_throttle() * t / ramp_s).min(1.15 * truth.hover_throttle()),
-                rate_sp_dps: [-6.0 * sim.state.roll, -6.0 * sim.state.pitch, 0.0],
+                setpoint: Setpoint::Rate([-6.0 * sim.state.roll, -6.0 * sim.state.pitch, 0.0]),
+                attitude: [1.0, 0.0, 0.0, 0.0],
                 gyro_dps: imu.gyro,
                 erpm_period_us: esc.exchange(&truth, &sim.rotor_speed),
                 specific_force: sf,

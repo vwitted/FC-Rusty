@@ -38,6 +38,7 @@ pub mod control {
     pub mod altitude;
     pub mod arm_origin;
     pub mod arming;
+    pub mod attitude;
     pub mod cal_led;
     pub mod indi;
     pub mod mag_cal;

@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! trajectory  modes::nav_step, or OuterLoop::hold   -> attitude reference, thrust
-//! attitude    AttitudeLoop                          -> body-rate setpoints
+//! attitude    AttitudeLoop                          -> Setpoint
 //! inner       InnerLoop                             -> four motor commands
 //! ```
 //!
@@ -20,6 +20,10 @@
 //! The rotor-speed loop (`Tuning::rotor_tau_s`) is an add-on that sits under
 //! either inner option.
 //!
+//! An attitude option either solves at 100 Hz and passes a body rate down, or
+//! passes its target attitude down to be tracked at the inner rate. `Setpoint`
+//! is one or the other.
+//!
 //! Units at these interfaces: angles and attitude rates in radians, rate
 //! setpoints and gyro in deg/s, thrust and motor commands normalised 0..=1.
 //! Signs: conventions.rs.
@@ -28,6 +32,7 @@
 
 use crate::airframe::Airframe;
 use crate::control::altitude::{AltitudeController, AltitudeGains};
+use crate::control::attitude::{AttitudeTarget, TiltTuning};
 use crate::control::indi::{Indi, IndiInput, IndiTuning};
 use crate::control::mixer::{ControlDemand, Mixer, QUAD_X};
 use crate::control::modes::{nav_step, NavInputs, NavOutputs, NavState};
@@ -47,6 +52,9 @@ pub enum AttitudeKind {
     Mpc,
     /// rate = kp * angle error, clamped: ordinary angle mode.
     AngleP,
+    /// Tilt before heading, on the quaternion, at the inner loop's rate
+    /// (control::attitude).
+    TiltPriority,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +125,7 @@ pub struct Tuning {
     pub position: PositionGains,
     pub mpc: MpcTuning,
     pub angle_p: AnglePTuning,
+    pub tilt: TiltTuning,
     pub pid: PidTuning,
     pub indi: IndiTuning,
     /// Time constant the rotor-speed loop gives every motor, s. 0 is off:
@@ -141,6 +150,7 @@ impl Tuning {
             max_iter: MpcModel::FIRMWARE.max_iter,
         },
         angle_p: AnglePTuning { kp: 6.0, max_rate_dps: 400.0 },
+        tilt: TiltTuning::BASE,
         pid: PidTuning {
             rate: PidGains { kp: 0.02, ki: 0.005, kd: 0.001 },
             yaw: PidGains { kp: 0.03, ki: 0.005, kd: 0.0 },
@@ -154,9 +164,18 @@ impl Tuning {
 
 // ---- Attitude slot ----
 
+/// What the attitude slot asks of the inner loop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Setpoint {
+    /// Body rates, deg/s.
+    Rate([f32; 3]),
+    /// An attitude, for the inner loop to track at its own rate.
+    Attitude(AttitudeTarget),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AttitudeOutput {
-    pub rate_sp_dps: [f32; 3],
+    pub setpoint: Setpoint,
     /// Solver iterations; 0 for a closed-form law.
     pub iterations: usize,
 }
@@ -164,6 +183,7 @@ pub struct AttitudeOutput {
 pub enum AttitudeLoop {
     Mpc(AttitudeMpc),
     AngleP { tuning: AnglePTuning, angles: [f32; 3], rates: [f32; 3] },
+    TiltPriority(AttitudeTarget),
 }
 
 impl AttitudeLoop {
@@ -180,17 +200,22 @@ impl AttitudeLoop {
                 angles: [0.0; 3],
                 rates: [0.0; 3],
             },
+            AttitudeKind::TiltPriority => AttitudeLoop::TiltPriority(AttitudeTarget::LEVEL),
         }
     }
 
-    /// Target [roll, pitch, yaw], rad, and body rates, rad/s. Held until
-    /// the next call.
+    /// Target [roll, pitch, yaw], rad, and rates, rad/s. Held until the next
+    /// call. The modes set only the yaw rate, and `TiltPriority` uses only
+    /// that.
     pub fn set_reference(&mut self, angles_rad: [f32; 3], rates_rad: [f32; 3]) {
         match self {
             AttitudeLoop::Mpc(m) => m.set_reference(angles_rad, rates_rad),
             AttitudeLoop::AngleP { angles, rates, .. } => {
                 *angles = angles_rad;
                 *rates = rates_rad;
+            }
+            AttitudeLoop::TiltPriority(t) => {
+                *t = AttitudeTarget::from_euler(angles_rad, rates_rad[2]);
             }
         }
     }
@@ -200,18 +225,21 @@ impl AttitudeLoop {
             AttitudeLoop::Mpc(m) => {
                 let out = m.solve(angles_rad, rates_rad);
                 AttitudeOutput {
-                    rate_sp_dps: out.rate_setpoints_rads.map(|r| r * RAD2DEG),
+                    setpoint: Setpoint::Rate(out.rate_setpoints_rads.map(|r| r * RAD2DEG)),
                     iterations: out.iterations,
                 }
             }
             AttitudeLoop::AngleP { tuning, angles, rates } => AttitudeOutput {
-                rate_sp_dps: core::array::from_fn(|i| {
+                setpoint: Setpoint::Rate(core::array::from_fn(|i| {
                     let error_deg = (angles[i] - angles_rad[i]) * RAD2DEG;
                     (tuning.kp * error_deg + rates[i] * RAD2DEG)
                         .clamp(-tuning.max_rate_dps, tuning.max_rate_dps)
-                }),
+                })),
                 iterations: 0,
             },
+            AttitudeLoop::TiltPriority(t) => {
+                AttitudeOutput { setpoint: Setpoint::Attitude(*t), iterations: 0 }
+            }
         }
     }
 
@@ -222,6 +250,7 @@ impl AttitudeLoop {
                 *angles = [0.0; 3];
                 *rates = [0.0; 3];
             }
+            AttitudeLoop::TiltPriority(t) => *t = AttitudeTarget::LEVEL,
         }
     }
 }
@@ -325,7 +354,9 @@ impl OuterLoop {
 pub struct InnerInput {
     /// Collective command, as a throttle.
     pub thrust: f32,
-    pub rate_sp_dps: [f32; 3],
+    pub setpoint: Setpoint,
+    /// Attitude estimate, body to world, [w, x, y, z].
+    pub attitude: [f32; 4],
     /// Gyro after the front-end low-pass (`Tuning::gyro_fc_hz`).
     pub gyro_dps: [f32; 3],
     /// Latest eRPM period per motor, microseconds; `None` where a frame was
@@ -356,6 +387,7 @@ pub struct InnerLoop {
     controller: InnerController,
     rotors: RotorState,
     rotor_tau_s: f32,
+    tilt: TiltTuning,
 }
 
 impl InnerLoop {
@@ -382,6 +414,7 @@ impl InnerLoop {
             controller,
             rotors: RotorState::new(),
             rotor_tau_s: tuning.rotor_tau_s,
+            tilt: tuning.tilt,
         }
     }
 
@@ -396,9 +429,13 @@ impl InnerLoop {
     /// One tick in flight. Roll and pitch are kept at the cost of thrust.
     pub fn step(&mut self, x: &InnerInput) -> InnerOutput {
         let speed = self.rotors.update(&self.model, &x.erpm_period_us, x.dt);
+        let rate_sp_dps = match &x.setpoint {
+            Setpoint::Rate(r) => *r,
+            Setpoint::Attitude(t) => self.tilt.rates(t, x.attitude).map(|r| r * RAD2DEG),
+        };
         match &mut self.controller {
             InnerController::Pid { pid, mixer } => {
-                let torque = pid.update(x.rate_sp_dps, x.gyro_dps, x.dt);
+                let torque = pid.update(rate_sp_dps, x.gyro_dps, x.dt);
                 let demand = ControlDemand {
                     thrust: x.thrust,
                     roll: torque[0],
@@ -420,7 +457,7 @@ impl InnerLoop {
                 let collective = self.model.speed_curve.speed(x.thrust);
                 let want = c.step(&IndiInput {
                     thrust: self.model.max_thrust * collective * collective,
-                    rate_sp: x.rate_sp_dps.map(|r| r * DEG2RAD),
+                    rate_sp: rate_sp_dps.map(|r| r * DEG2RAD),
                     rate_dot_sp: [0.0; 3],
                     rate: x.gyro_dps.map(|r| r * DEG2RAD),
                     speed,
@@ -480,7 +517,8 @@ mod tests {
     fn input(thrust: f32, rate_sp_dps: [f32; 3]) -> InnerInput {
         InnerInput {
             thrust,
-            rate_sp_dps,
+            setpoint: Setpoint::Rate(rate_sp_dps),
+            attitude: [1.0, 0.0, 0.0, 0.0],
             gyro_dps: [0.0; 3],
             erpm_period_us: [None; 4],
             specific_force: 9.81,
@@ -512,17 +550,27 @@ mod tests {
         Tuning { stack: Stack { attitude: kind, ..Tuning::BASE.stack }, ..Tuning::BASE }
     }
 
+    /// Body rates a setpoint asks for at a level attitude.
+    fn rates(o: AttitudeOutput) -> [f32; 3] {
+        match o.setpoint {
+            Setpoint::Rate(r) => r,
+            Setpoint::Attitude(t) => {
+                TiltTuning::BASE.rates(&t, [1.0, 0.0, 0.0, 0.0]).map(|r| r * RAD2DEG)
+            }
+        }
+    }
+
     /// Every option in the slot must agree on direction: a positive
     /// reference gives a positive rate on that axis and nothing else.
     #[test]
     fn attitude_options_agree_on_direction() {
-        for kind in [AttitudeKind::Mpc, AttitudeKind::AngleP] {
+        for kind in [AttitudeKind::Mpc, AttitudeKind::AngleP, AttitudeKind::TiltPriority] {
             for axis in 0..3 {
                 let mut a = AttitudeLoop::new(&with_attitude(kind), DT);
                 let mut r = [0.0; 3];
                 r[axis] = 0.1;
                 a.set_reference(r, [0.0; 3]);
-                let out = a.solve([0.0; 3], [0.0; 3]).rate_sp_dps;
+                let out = rates(a.solve([0.0; 3], [0.0; 3]));
                 for (i, v) in out.iter().enumerate() {
                     if i == axis {
                         assert!(*v > 0.5, "{kind:?} axis {axis}: {out:?}");
@@ -538,22 +586,22 @@ mod tests {
     /// heading target follows the aircraft while the pilot is yawing.
     #[test]
     fn attitude_options_pass_a_yaw_rate_command() {
-        for kind in [AttitudeKind::Mpc, AttitudeKind::AngleP] {
+        for kind in [AttitudeKind::Mpc, AttitudeKind::AngleP, AttitudeKind::TiltPriority] {
             let mut a = AttitudeLoop::new(&with_attitude(kind), DT);
             a.set_reference([0.0; 3], [0.0, 0.0, 0.5]);
-            let yaw = a.solve([0.0; 3], [0.0; 3]).rate_sp_dps[2];
+            let yaw = rates(a.solve([0.0; 3], [0.0; 3]))[2];
             assert!(yaw > 1.0, "{kind:?} ignored the yaw stick: {yaw}");
         }
     }
 
     #[test]
     fn reset_clears_the_attitude_reference() {
-        for kind in [AttitudeKind::Mpc, AttitudeKind::AngleP] {
+        for kind in [AttitudeKind::Mpc, AttitudeKind::AngleP, AttitudeKind::TiltPriority] {
             let mut a = AttitudeLoop::new(&with_attitude(kind), DT);
             a.set_reference([0.3, 0.0, 0.0], [0.0; 3]);
             a.solve([0.0; 3], [0.0; 3]);
             a.reset();
-            let out = a.solve([0.0; 3], [0.0; 3]).rate_sp_dps;
+            let out = rates(a.solve([0.0; 3], [0.0; 3]));
             assert!(out.iter().all(|v| v.abs() < 1e-3), "{kind:?}: {out:?}");
         }
     }

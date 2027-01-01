@@ -87,6 +87,7 @@ mod control {
     pub mod altitude;
     pub mod arm_origin;
     pub mod arming;
+    pub mod attitude;
     pub mod cal_led;
     pub mod indi;
     pub mod mag_cal;
@@ -152,7 +153,7 @@ use airframe::{Airframe, Source};
 use control::mixer::AirmodeGate;
 use control::modes::{CogGate, EntryState, FlightMode, ModeSelect, NavEvent, NavInputs, PosEstimate};
 use control::mpc::{MPC_DT, MPC_PERIOD_US};
-use control::stack::{InnerInput, InnerKind, InnerLoop, OuterLoop, Tuning};
+use control::stack::{InnerInput, InnerKind, InnerLoop, OuterLoop, Setpoint, Tuning};
 use drivers::baro::{self, BaroSample};
 use drivers::crsf::RcChannels;
 use drivers::dshot_bb_decode::BbTelemetry;
@@ -181,7 +182,7 @@ use estimation::{
 /// The aircraft this build flies.
 const FLIGHT_AIRFRAME: Airframe = airframes::DEADCAT_7IN;
 /// Its controllers and gains.
-const FLIGHT_TUNING: Tuning = airframes::deadcat_7in::TUNING_INDI;
+const FLIGHT_TUNING: Tuning = airframes::deadcat_7in::TUNING_INDI_TILT;
 
 const FLIGHT_IMU_FILTER: ImuFilterParams =
     ImuFilterParams { gyro_fc_hz: FLIGHT_TUNING.gyro_fc_hz, ..ImuFilterParams::DEFAULT };
@@ -244,7 +245,7 @@ static IMU_DATA_FOR_NAV: Signal<CriticalSectionRawMutex, ImuData> = Signal::new(
 #[derive(Clone, Copy)]
 pub struct OuterLoopCommand {
     pub thrust: f32,
-    pub rate_sp_degs: [f32; 3],
+    pub setpoint: Setpoint,
     pub armed: bool,
 }
 
@@ -3669,7 +3670,7 @@ async fn navigation_task() {
             // navigation tick. The MPC's A/B model is discretised for
             // exactly this period (mpc::MPC_DT), so dt_outer == dt. The
             // block yields the freshly-computed rate setpoints.
-            let rate_sp_degs = {
+            let setpoint = {
                 let dt_outer: f32 = dt; // 100 Hz
 
                 // Current IMU state in radians
@@ -3750,13 +3751,13 @@ async fn navigation_task() {
                     mpc_iters_max = mpc_iters_last;
                 }
 
-                att_out.rate_sp_dps
+                att_out.setpoint
             };
 
             // ---- Publish to fast inner loop ----
             OUTER_CMD.sender().send(OuterLoopCommand {
                 thrust: outer.thrust(),
-                rate_sp_degs,
+                setpoint,
                 armed: true,
             });
         } else {
@@ -3765,7 +3766,7 @@ async fn navigation_task() {
 
             OUTER_CMD.sender().send(OuterLoopCommand {
                 thrust: 0.0,
-                rate_sp_degs: [0.0; 3],
+                setpoint: Setpoint::Rate([0.0; 3]),
                 armed: false,
             });
         }
@@ -3922,7 +3923,7 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
         // We use try_get() so it never blocks the fast loop
         let cmd = receiver.try_get().unwrap_or(OuterLoopCommand {
             thrust: 0.0,
-            rate_sp_degs: [0.0; 3],
+            setpoint: Setpoint::Rate([0.0; 3]),
             armed: false,
         });
 
@@ -3932,7 +3933,8 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
             let a = imu.accel;
             let input = InnerInput {
                 thrust: cmd.thrust,
-                rate_sp_dps: cmd.rate_sp_degs,
+                setpoint: cmd.setpoint,
+                attitude: imu.quaternion,
                 gyro_dps: imu.gyro,
                 erpm_period_us,
                 specific_force: libm::sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]),

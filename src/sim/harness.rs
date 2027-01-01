@@ -12,7 +12,8 @@ use crate::airframe::Airframe;
 use crate::control::modes::{FlightMode, NavInputs, PosEstimate};
 use crate::control::mpc::MPC_DT;
 use crate::control::position::PositionGains;
-use crate::control::stack::{HoldInputs, InnerInput, InnerLoop, OuterLoop, PositionHold, Tuning};
+use crate::control::stack::{HoldInputs, InnerInput, InnerLoop, OuterLoop, PositionHold, Setpoint, Tuning};
+use crate::control::attitude::quat_from_euler;
 use crate::imu_filter::Biquad;
 use crate::sim::conditions::{CommandDelay, Conditions, EscTelemetry, PropWashState, RotorVibrationState};
 use crate::sim::degrade::{Degradation, Degrader};
@@ -542,7 +543,7 @@ pub fn run_case(
     });
 
     let steps = (h.total_s / r.dt) as usize;
-    let mut rate_sp_degs = [0.0f32; 3];
+    let mut setpoint = Setpoint::Rate([0.0; 3]);
 
     let mut att_sq = 0.0f64;
     let mut alt_sq = 0.0f64;
@@ -809,19 +810,23 @@ pub fn run_case(
             }
             trace_due = trace.is_some();
 
-            rate_sp_degs = outer
+            setpoint = outer
                 .attitude
                 .solve(
                     [angle[0] * DEG2RAD, angle[1] * DEG2RAD, angle[2] * DEG2RAD],
                     [gyro[0] * DEG2RAD, gyro[1] * DEG2RAD, gyro[2] * DEG2RAD],
                 )
-                .rate_sp_dps;
+                .setpoint;
         }
 
         let sf = truth.accel;
         let cmd = inner.step(&InnerInput {
             thrust: outer.thrust(),
-            rate_sp_dps: rate_sp_degs,
+            setpoint,
+            attitude: match &mekf {
+                Some(m) => m.quaternion(),
+                None => quat_from_euler(angle.map(|a| a * DEG2RAD)),
+            },
             gyro_dps: gyro,
             erpm_period_us: telemetry.exchange(&sim.airframe, &sim.rotor_speed),
             specific_force: libm::sqrtf(sf[0] * sf[0] + sf[1] * sf[1] + sf[2] * sf[2]),
@@ -967,7 +972,7 @@ mod tests {
     #[test]
     fn every_stack_combination_flies() {
         use crate::control::stack::{AttitudeKind, InnerKind, Stack};
-        for attitude in [AttitudeKind::Mpc, AttitudeKind::AngleP] {
+        for attitude in [AttitudeKind::Mpc, AttitudeKind::AngleP, AttitudeKind::TiltPriority] {
             for inner in [InnerKind::Pid, InnerKind::Indi] {
                 let mut tun = Tuning { stack: Stack { attitude, inner }, ..Tuning::BASE };
                 tun.pid.rate = crate::control::pid::PidGains { kp: 0.009, ki: 0.005, kd: 0.00015 };
@@ -987,6 +992,22 @@ mod tests {
             let m = run_case(&h, t, Degradation::none(), 1, None);
             assert!(m.failed_at.is_none() && m.att_rms < 2.0, "{name}: {m:?}");
         }
+    }
+
+    /// The flown set rights itself from upside down, which the attitude MPC
+    /// does not manage in 100 m.
+    #[test]
+    fn the_flown_set_recovers_from_upside_down() {
+        use crate::airframes::{deadcat_7in::TUNING_INDI_TILT, DEADCAT_7IN};
+        let h = HarnessCfg {
+            total_s: 8.0,
+            target_alt: 100.0,
+            initial_attitude_deg: [179.0, 0.0, 0.0],
+            ..HarnessCfg::firmware_rates(DEADCAT_7IN)
+        };
+        let m = run_case(&h, &TUNING_INDI_TILT, Degradation::none(), 1, None);
+        assert!(m.failed_at.is_none(), "{m:?}");
+        assert!(m.recovered_at.is_some_and(|t| t < 2.0) && m.alt_min > 60.0, "{m:?}");
     }
 
     fn indi(t: Tuning) -> Tuning {

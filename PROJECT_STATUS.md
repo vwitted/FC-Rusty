@@ -99,7 +99,7 @@ d`).
   recovery from losing attitude.
 - **Comms**: CRSF RC (6 channels), GPS (UBX preferred, NMEA fallback), defmt over USART6.
 - **Control loop**: Asynchronous dual-loop architecture communicating via lock-free `Watch` channel:
-  - **Outer Loop (100 Hz)**: `navigation_task` handles Attitude MPC, altitude hold, position hold, and RC processing.
+  - **Outer Loop (100 Hz)**: `navigation_task` handles the attitude target (or Attitude MPC), altitude hold, position hold, and RC processing.
   - **Inner Loop (8 kHz)**: `control_loop` executes the rate PID and DShot output, fully synchronized to the MEKF gyro predicts without arbitrary timers.
 - **Motor plant**: props-on bench step capture 2026-09-12
   (`docs/plant-capture-2026-09-12.log`) gives a rotor-speed time constant
@@ -262,6 +262,16 @@ d`).
    line also reports `step max`, the longest inner-loop step. (b) Check the
    motor pole count: INDI takes rotor speed from eRPM, and 7 pairs is an
    assumption.
+
+9. **Tilt-prioritised attitude law flown in place of the attitude MPC
+   (2027-01-01). Host-tested; not bench-tested or flown.**
+   `FLIGHT_TUNING` is `deadcat_7in::TUNING_INDI_TILT`
+   (`control/attitude.rs`). It runs on the quaternion at the inner rate; the
+   100 Hz task only sets the target. In the sim a 20 degree roll takes 0.27 s
+   instead of 1.76 s, and a start upside down recovers in 1.3 s with 29 m
+   lost. Tilt rate is limited to 120 deg/s because the MEKF's error in hard
+   reversals grows with it. The MPC remains an option (`TUNING_INDI`). The
+   `mpc_*` timing lines no longer time a solve.
 
 ## ****Alpha Complete 03-05-2026****
 
@@ -480,7 +490,8 @@ All host-tested (`cargo test --lib --no-default-features --target x86_64-unknown
 | Rotor speed      | `control/rotor.rs`       | Speed from eRPM or model; optional speed loop |
 | Airframes        | `airframe.rs`, `airframes/` | Physical figures with their sources; mixer and hover throttle derived |
 | Rate PID         | `control/pid.rs`         | 3-axis, derivative-on-measurement, D-term LPF, anti-windup   |
-| Attitude MPC     | `control/mpc.rs`         | 6-state roll/pitch/yaw+rates, tinympc ADMM, 100 Hz           |
+| Attitude law     | `control/attitude.rs`    | Tilt before heading, quaternion, inner rate. Flown |
+| Attitude MPC     | `control/mpc.rs`         | 6-state roll/pitch/yaw+rates, tinympc ADMM, 100 Hz. Option, not selected |
 | Altitude hold    | `control/altitude.rs`    | PID + hover feedforward, anti-windup, gated on PosKF.ready   |
 | Position PD      | `control/position.rs`    | Horizontal hold, world→body rotation, tilt-limited — **written, not yet wired** |
 | Quad-X mixer     | `control/mixer.rs`       | Airmode + no-airmode paths, phantom-thrust prevention         |

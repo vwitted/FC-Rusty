@@ -4,9 +4,10 @@
 //! `logs/plant_capture/plant-fit_20260914-075800.log`.
 
 use crate::airframe::{Airframe, Source, Sources, SpeedCurve};
+use crate::control::attitude::TiltTuning;
 use crate::control::indi::IndiTuning;
 use crate::control::pid::{PidGains, PidLimits};
-use crate::control::stack::{InnerKind, PidTuning, Stack, Tuning};
+use crate::control::stack::{AttitudeKind, InnerKind, PidTuning, Stack, Tuning};
 
 pub const AIRFRAME: Airframe = Airframe {
     name: "deadcat_7in",
@@ -104,7 +105,7 @@ pub const TUNING_PID_ROTOR: Tuning = Tuning {
     ..Tuning::BASE
 };
 
-/// INDI as flown. From a scan scored on the sweep and on `ga_tune`'s
+/// INDI under the attitude MPC. From a scan scored on the sweep and on `ga_tune`'s
 /// GA_ROBUST=1 set: the survival envelope of the formula gains, with
 /// settings either side of it that hold up too. Not flown yet.
 pub const TUNING_INDI: Tuning = Tuning {
@@ -116,6 +117,16 @@ pub const TUNING_INDI: Tuning = Tuning {
         ..IndiTuning::BASE
     },
     ..TUNING_INDI_BASE
+};
+
+/// `TUNING_INDI` under the tilt-prioritised attitude law. The rate limit
+/// is set by the attitude estimator, whose error in hard reversals grows with
+/// it (2.8 deg RMS at 200 deg/s, 1.8 at 120, `airmode_transitions`). The cost
+/// is height lost in recovering from an upset. Not flown yet.
+pub const TUNING_INDI_TILT: Tuning = Tuning {
+    stack: Stack { attitude: AttitudeKind::TiltPriority, ..TUNING_INDI.stack },
+    tilt: TiltTuning { max_tilt_rate: 120.0 * core::f32::consts::PI / 180.0, ..TiltTuning::BASE },
+    ..TUNING_INDI
 };
 
 /// INDI as `ga_tune` fitted it with GA_ROBUST=1, before the integral term
@@ -141,4 +152,5 @@ pub const TUNINGS: &[(&str, Tuning)] = &[
     ("indi_base", TUNING_INDI_BASE),
     ("indi", TUNING_INDI),
     ("indi_stiff", TUNING_INDI_STIFF),
+    ("indi_tilt", TUNING_INDI_TILT),
 ];

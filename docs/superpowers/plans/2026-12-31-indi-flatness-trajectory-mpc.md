@@ -1,6 +1,6 @@
 # INDI, Flatness Control and Trajectory MPC Implementation Plan
 
-> **Status 2027-01-01:** Tasks 1 and 6-10 done. Task 10's gate is not met on torque-step peak; the user selected INDI on overall judgement. See `docs/2027-01-01-inner-loop-comparison.md`. Task 11 is done except the split into separate rate and DShot tasks, which waits for Task 2's timing. Controllers are interchangeable options (section 3a), and PID and the attitude MPC stay available in firmware.
+> **Status 2027-01-01:** Tasks 1 and 6-10 done. Task 10's gate is not met on torque-step peak; the user selected INDI on overall judgement. See `docs/2027-01-01-inner-loop-comparison.md`. Task 11 is done except the split into separate rate and DShot tasks, which waits for Task 2's timing. Task 12's attitude law is done and selected; its flatness map moves to Task 13, which is its first user. Controllers are interchangeable options (section 3a), and PID and the attitude MPC stay available in firmware.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -250,7 +250,7 @@ impl TiltPriority { fn step(&self, r:&AttitudeRef, q:[f32;4], rate:[f32;3]) -> I
 Implements equations 14-28 of Sun et al. in NED/FRD, using the measured attitude and thrust in the feedforward. Error quaternion `q_e = q⁻¹ ⊗ q_d`, split into tilt and yaw parts. Tilt gain starts at `k_Ω/2.8`; yaw gain at one tenth of it.
 
 - [ ] Tests: `yaw_error_does_not_tilt`; `recovers_from_inverted` (180° roll, no NaN, tilt under 5° within 3 s in sim); `yaw_error_takes_short_way`; `feedforward_matches_finite_difference` (rates on a circle within 1 %); `free_fall_request_is_finite` (thrust direction held when the vector is near zero); NED direction tests.
-- [ ] Implement as `AttitudeKind::TiltPriority`, run in `rate_task` at 2 kHz; the 100 Hz options stay in `OuterLoop`. Acro, AltHold and rescue levelling pass an attitude reference. Re-run the Task 10 gate, commit.
+- [x] Implemented as `AttitudeKind::TiltPriority`, run in `InnerLoop::step`, without the flatness map or acceleration feedforward; the 100 Hz options stay in `OuterLoop`. Acro, AltHold and rescue levelling pass an attitude reference. Re-run the Task 10 gate, commit.
 
 ### Task 13: Reference generator and flatness position control
 
@@ -291,7 +291,7 @@ Recursive least squares on filtered increments, following Blaha et al. equations
 **Produces:** `TrajMpc<const PH, const CH>` with `solve(&StateNow, &[PosRef; PH], d_hat) -> MpcPlan` and `MpcPlan::accel_at(t, x_now) -> AccelRef`; `TrajectoryController::{Dfbc, Mpc, Lqr}`.
 
 - Model: 9 states (position, velocity, acceleration), 3 inputs (commanded acceleration). The attitude and INDI loops appear as one lag, `ȧ = (a_cmd - a)/τ_att`, with `τ_att` measured in sim. It is linear and time-invariant, so TinyMPC's cached gain stays valid.
-- Horizon: 20 steps of 50 ms, solved at 100 Hz, `f32`, iteration cap, warm start. The solver's infinite-horizon cost is the terminal cost.
+- Horizon: 20 steps of 50 ms, solved at 100 Hz, `f32`, iteration cap, warm start. The solver's infinite-horizon cost is the terminal cost. Horizon length (1 s) follows the slowest dynamics predicted, translation; the step (50 ms) follows the fastest, tilt response. With `TUNING_INDI_TILT` that lag starts at 1/8 s. The solve period (10 ms) is separate from both, unlike `mpc.rs`, where `MPC_DT` is all three.
 - Constraints: tilt cone on specific force (`CircularCone`), vertical thrust limits, soft velocity limits. The disturbance shifts the acceleration, input and cone vertex, which gives offset-free tracking.
 - Delay: propagate the state by the measured solve time before solving. Between solves apply `u* + K·(x - x*)`, with `K` from a Riccati solve at start-up because the crate does not expose its own.
 - `Lqr` is the same model with constraints off. On this linear model it equals the document's time-varying LQR baseline.

@@ -53,7 +53,7 @@ use crate::sim::conditions::{CommandDelay, Conditions, EscTelemetry, PropWashSta
 use crate::sim::degrade::{Degradation, Degrader};
 use crate::airframe::Airframe;
 use crate::airframes::RACER_5IN;
-use crate::control::stack::{HoldInputs, InnerInput, InnerLoop, OuterLoop, PositionHold, Tuning};
+use crate::control::stack::{HoldInputs, InnerInput, InnerLoop, OuterLoop, PositionHold, Setpoint, Tuning};
 use crate::sim::harness::{FailCause, Rates, FLYAWAY_MARGIN_M};
 use crate::sim::mag_sim::{MagSim, MagSimParams};
 use crate::sim::sensors::{BaroSim, GpsSim, NmeaAltitudeParams, RangeSim, RangeSimParams, Terrain, WindParams, WindSim};
@@ -635,7 +635,7 @@ pub fn run_traced(
     let mut delay = CommandDelay::new(sc.conditions.command_delay, [hover; 4]);
     let mut inner_loop = InnerLoop::new(&sc.plant, tun, r.inner_hz());
     inner_loop.start_airborne();
-    let mut rate_sp = [0.0f32; 3];
+    let mut setpoint = Setpoint::Rate([0.0; 3]);
 
     let mut alt_target = sc.start_alt;
     let mut att_ref = [0.0f32; 2];
@@ -1042,13 +1042,14 @@ pub fn run_traced(
             if let Some(tilt) = tilt {
                 att_ref = [tilt[0] * RAD2DEG, tilt[1] * RAD2DEG];
             }
-            rate_sp = outer_loop.attitude.solve(e, rates).rate_sp_dps;
+            setpoint = outer_loop.attitude.solve(e, rates).setpoint;
         }
 
         let pid_gyro = if sc.control_on_truth { truth.gyro } else { gyro_corr };
         let cmd = inner_loop.step(&InnerInput {
             thrust: outer_loop.thrust(),
-            rate_sp_dps: rate_sp,
+            setpoint,
+            attitude: if sc.control_on_truth { sim.state.q } else { mekf.quaternion() },
             gyro_dps: pid_gyro,
             erpm_period_us: telemetry.exchange(&sim.airframe, &sim.rotor_speed),
             specific_force: libm::sqrtf(

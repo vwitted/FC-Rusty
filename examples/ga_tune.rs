@@ -41,7 +41,7 @@ use fc_rusty::sim::harness::{
 };
 use fc_rusty::sim::sensors::Rng;
 use fc_rusty::airframes;
-use fc_rusty::control::stack::{InnerKind, Tuning};
+use fc_rusty::control::stack::{AttitudeKind, InnerKind, Tuning};
 use core::derive;
 
 /// Flights are shorter than the sweep's 10 s: both disturbances land by 5 s,
@@ -124,7 +124,8 @@ const INDI_GENES: [Gene; 6] = [
 impl Search {
     /// `INNER`: pid (the default), pid-rotor (PID over the rotor-speed
     /// loop), or indi. FLAT_MIXER=1 asks what the PID gains look like
-    /// without the collective trim. Everything not in the gene list, the
+    /// without the collective trim. ATTITUDE=tilt tunes under the
+    /// tilt-prioritised law instead of the attitude MPC. Everything not in the gene list, the
     /// altitude gains included (see the header), stays at the baseline.
     fn from_env() -> Self {
         let mut base = Tuning::BASE;
@@ -143,6 +144,9 @@ impl Search {
                 genes = INDI_GENES.to_vec();
             }
             other => panic!("INNER={other}: expected pid, pid-rotor or indi"),
+        }
+        if std::env::var("ATTITUDE").is_ok_and(|v| v == "tilt") {
+            base.stack.attitude = AttitudeKind::TiltPriority;
         }
         Self { base, genes }
     }
