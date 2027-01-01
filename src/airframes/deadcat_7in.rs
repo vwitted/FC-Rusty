@@ -3,9 +3,9 @@
 //! Measurements: `docs/motor_body_measurements.md` (2026-09-20) and
 //! `logs/plant_capture/plant-fit_20260914-075800.log`.
 
-use crate::airframe::{Airframe, Source, Sources};
+use crate::airframe::{Airframe, Source, Sources, SpeedCurve};
 use crate::control::pid::{PidGains, PidLimits};
-use crate::control::stack::{PidTuning, Tuning};
+use crate::control::stack::{InnerKind, PidTuning, Stack, Tuning};
 
 pub const AIRFRAME: Airframe = Airframe {
     name: "deadcat_7in",
@@ -37,11 +37,20 @@ pub const AIRFRAME: Airframe = Airframe {
     // settles it: hover at 27 % throttle means 100 N, 54 % means 25 N.
     max_thrust: 100.0,
     yaw_torque_coeff: 0.015,
-    // Mean of 272 steps. Per motor: M1 31.8, M2 42.1, M3 30.4, M4 42.3 ms;
-    // spin-up is 1.23x slower than spin-down.
-    motor_tau: 0.0369,
+    // 272 steps, props on. M2 and M4 are slower than M1 and M3.
+    motor_tau: [0.0318, 0.0421, 0.0304, 0.0423],
+    motor_tau_up_down: 1.23,
+    // Fitted to settled speeds at 8, 12, 15, 20 and 25 % throttle, within
+    // 18 rpm on every motor. Mean of the four:
+    // rpm = 16476·δ + 5730·√δ - 255.
+    speed_curve: SpeedCurve { linear: 0.75059, root: 0.26103, offset: -0.01162 },
+    // The same fit extrapolated to full throttle, 21951 rpm. No sag.
+    max_speed: 2298.7,
+    // An 8 g, 178 mm prop as a rod, plus the motor bell.
+    rotor_inertia: 2.5e-5,
     // Carried over from the 5-inch figure; not sized for this frame.
     drag_k: 0.0065,
+    drag_lin: [0.0; 3],
     pole_pairs: 7,
     sources: Sources {
         mass: Source::Measured,
@@ -50,6 +59,9 @@ pub const AIRFRAME: Airframe = Airframe {
         max_thrust: Source::Datasheet,
         yaw_torque_coeff: Source::Estimated,
         motor_tau: Source::Measured,
+        speed_curve: Source::Measured,
+        max_speed: Source::Estimated,
+        rotor_inertia: Source::Estimated,
         drag_k: Source::Estimated,
         pole_pairs: Source::Estimated,
     },
@@ -68,3 +80,17 @@ pub const TUNING_GA_V2: Tuning = Tuning {
     },
     ..Tuning::BASE
 };
+
+/// INDI on its starting values: nothing here is fitted, the gains follow
+/// from the rotor loop's time constant.
+pub const TUNING_INDI_BASE: Tuning = Tuning {
+    stack: Stack { inner: InnerKind::Indi, ..Tuning::BASE.stack },
+    rotor_tau_s: 0.015,
+    ..Tuning::BASE
+};
+
+/// Selectable by name in the sim tools.
+pub const TUNINGS: &[(&str, Tuning)] = &[
+    ("ga_v2", TUNING_GA_V2),
+    ("indi_base", TUNING_INDI_BASE),
+];

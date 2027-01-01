@@ -24,6 +24,7 @@
 //   Positive Z acceleration = downward (gravity is +9.81)
 
 use crate::airframe::Airframe;
+use crate::sim::conditions::{Battery, Conditions};
 
 /// Full state of the quadcopter.
 ///
@@ -133,6 +134,13 @@ pub struct QuadSim {
     /// Steady wind in world NED, m/s. Reaches the aircraft only through
     /// `Airframe::drag_k`.
     pub wind_ned: [f32; 3],
+    pub battery: Battery,
+    /// Thrust each prop makes at a given speed, relative to the airframe's
+    /// figure. Below 1 is a damaged prop: telemetry still reads the right
+    /// speed.
+    pub prop_scale: [f32; 4],
+    /// Disturbance torque in body axes, N·m, held until changed.
+    pub external_torque: [f32; 3],
     pub state: QuadState,
     /// Actual motor output after ESC+motor lag (0.0–1.0 per motor).
     /// Commands are filtered through a first-order lag before producing thrust.
@@ -157,6 +165,9 @@ impl QuadSim {
         Self {
             airframe,
             wind_ned: [0.0; 3],
+            battery: Battery::FULL,
+            prop_scale: [1.0; 4],
+            external_torque: [0.0; 3],
             state: initial_state,
             rotor_speed: [0.0; 4],
             last_accel_world: [0.0, 0.0, 0.0],
@@ -166,12 +177,15 @@ impl QuadSim {
     /// Create a sim pre-initialised for hover: rotor speed already at the
     /// value that holds altitude, so the first step is an equilibrium.
     pub fn new_hovering(airframe: Airframe, altitude: f32) -> Self {
-        let hover = airframe.hover_throttle();
+        let hover = airframe.hover_speed();
         Self {
             state: QuadState::hovering(altitude),
             rotor_speed: [hover; 4],
             airframe,
             wind_ned: [0.0; 3],
+            battery: Battery::FULL,
+            prop_scale: [1.0; 4],
+            external_torque: [0.0; 3],
             // In hover the net specific force in world NED is zero
             // (thrust exactly cancels gravity). Kinematic accel is 0,0,0.
             last_accel_world: [0.0, 0.0, 0.0],
@@ -223,17 +237,22 @@ impl QuadSim {
         // goes. See plant_fit.rs.
         //
         // With the square here, `motor_tau` is the motor's own mechanical
-        // time constant: one number, measurable from a bench capture,
-        // direction-independent.
+        // time constant, measurable from a bench capture. What direction
+        // dependence remains is `motor_tau_up_down`.
         //
         // The simplification was reasonable while the sim was a rough
         // check on firmware that did not exist yet. It stopped being
         // reasonable once the sim became the thing deciding rate gains,
         // because the throttle-to-thrust curve is what sets loop gain.
-        let alpha = (dt / p.motor_tau).min(1.0);
+        let volts = self.battery.voltage_frac(&self.rotor_speed);
+        let mut rotor_accel = [0.0f32; 4];
         for i in 0..4 {
-            let cmd = motors.motors[i].clamp(0.0, 1.0);
-            self.rotor_speed[i] += (cmd - self.rotor_speed[i]) * alpha;
+            let target = p.speed_curve.speed(motors.motors[i]) * volts;
+            let (up, down) = p.motor_tau_directions(i);
+            let tau = if target > self.rotor_speed[i] { up } else { down };
+            let step = (target - self.rotor_speed[i]) * (dt / tau).min(1.0);
+            self.rotor_speed[i] += step;
+            rotor_accel[i] = step / dt * p.max_speed;
         }
 
         // ---- Convert actual motor output to forces and torques ----
@@ -243,7 +262,9 @@ impl QuadSim {
         // quadratic -- which is why hover sits near 54% throttle at this
         // thrust-to-weight rather than 29%.
         let thrust_per_motor: [f32; 4] =
-            core::array::from_fn(|i| p.thrust_frac(self.rotor_speed[i]) * p.max_thrust / 4.0);
+            core::array::from_fn(|i| {
+            p.thrust_frac(self.rotor_speed[i]) * p.max_thrust / 4.0 * self.prop_scale[i]
+        });
 
         // Total thrust (acts along body Z axis, which is "up" in body frame)
         let total_thrust: f32 = thrust_per_motor.iter().sum();
@@ -283,7 +304,16 @@ impl QuadSim {
                 cw += thrust_per_motor[i];
             }
         }
-        let yaw_torque = (ccw - cw) * p.yaw_torque_coeff;
+        let mut yaw_torque = (ccw - cw) * p.yaw_torque_coeff;
+        // Spinning a rotor up pushes the frame the opposite way, the same
+        // sense as that rotor's drag reaction.
+        for i in 0..4 {
+            yaw_torque += p.spin_sign(i) * p.rotor_inertia * rotor_accel[i];
+        }
+
+        let roll_torque = roll_torque + self.external_torque[0];
+        let pitch_torque = pitch_torque + self.external_torque[1];
+        let yaw_torque = yaw_torque + self.external_torque[2];
 
         // ---- Angular acceleration (body frame) ----
         //
@@ -335,7 +365,12 @@ impl QuadSim {
             self.state.vz - self.wind_ned[2],
         );
         let speed = libm::sqrtf(rel.x * rel.x + rel.y * rel.y + rel.z * rel.z);
-        let a_drag = rel * (-(p.drag_k / p.mass) * speed);
+        let mut a_drag = rel * (-(p.drag_k / p.mass) * speed);
+        if p.drag_lin != [0.0; 3] {
+            let v = rot.inverse() * rel;
+            let d = &p.drag_lin;
+            a_drag += rot * Vector3::new(-d[0] * v.x, -d[1] * v.y, -d[2] * v.z);
+        }
 
         // Gravity (NED: positive Z = down)
         let gravity = 9.81;
@@ -409,6 +444,12 @@ impl QuadSim {
         // and state estimators (ground truth for the body-frame accel
         // that an IMU would measure: sf_body = R^T * (a_world - g)).
         self.last_accel_world = [ax, ay, az];
+    }
+
+    /// Apply the steady parts of a flight's conditions.
+    pub fn set_conditions(&mut self, c: &Conditions) {
+        self.battery = c.battery;
+        self.prop_scale = c.prop_scale;
     }
 
     /// What the IMU would read (for feeding back to the controller).
@@ -489,6 +530,8 @@ mod tests {
                 yaw: 0.0,
             })
             .motors;
+        // Settled rotors: trim, not spin-up, is what is under test.
+        sim.rotor_speed = motors.map(|d| p.speed_curve.speed(d));
         // Only 0.2 s: the moment is violent enough to carry the aircraft
         // through 90 degrees of pitch in under a second, and past that the
         // reported Euler angles go through the singularity and stop
@@ -520,6 +563,8 @@ mod tests {
                 yaw: 0.0,
             })
             .motors;
+        // Settled rotors: trim, not spin-up, is what is under test.
+        sim.rotor_speed = motors.map(|d| p.speed_curve.speed(d));
         for _ in 0..500 {
             sim.step(&MotorForces { motors }, 1.0 / 500.0);
         }
@@ -586,6 +631,8 @@ mod tests {
         p.motor_xy = Airframe::symmetric_arms(0.12);
         let hover = p.hover_throttle();
         let mut sim = QuadSim::new(p, QuadState::hovering(50.0));
+        // Settled rotors: trim, not spin-up, is what is under test.
+        sim.rotor_speed = [hover; 4].map(|d| p.speed_curve.speed(d));
         for _ in 0..500 {
             sim.step(&MotorForces { motors: [hover; 4] }, 1.0 / 500.0);
         }
@@ -685,7 +732,7 @@ mod tests {
         // step size derives from the parameter, so the test follows a
         // change to the measured value instead of restating it.
         let params = RACER_5IN;
-        let dt = params.motor_tau / 6.0; // six steps per time constant
+        let dt = params.mean_motor_tau() / 6.0; // six steps per time constant
         let mut sim = QuadSim::new(params, QuadState::hovering(10.0));
 
         // Command full throttle — motor state starts at 0

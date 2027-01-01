@@ -78,13 +78,8 @@ fn main() {
 
     // ---- Physics sim --------------------------------------------------
     // Pre-set motor state to hover throttle so it doesn't drop on frame 1.
-    let mut sim = QuadSim {
-        rotor_speed: [hover_throttle; 4],
-        state: initial_state,
-        airframe: params,
-        wind_ned: [0.0; 3],
-        last_accel_world: [0.0; 3],
-    };
+    let mut sim = QuadSim::new(params, initial_state);
+    sim.rotor_speed = [hover_throttle; 4];
 
     // ---- Sensor simulators --------------------------------------------
     let mut gps = GpsSim::new(10.0, 2.0, 5.0, 0xBEEF_CAFE);

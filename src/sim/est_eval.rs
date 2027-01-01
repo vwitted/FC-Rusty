@@ -49,10 +49,11 @@ use crate::gps_latency::{AltitudeRate, GpsLatencyEstimator, LatencyParams, Laten
 use crate::estimation::{gps_velocity_ned, range_to_vertical, PosKf, PosKfParams, RangeFuse, RangeFusionParams};
 use crate::gps_accel::GpsAccelEstimator;
 use crate::imu_filter::{Biquad, ImuFilterParams};
+use crate::sim::conditions::{CommandDelay, Conditions, EscTelemetry, PropWashState, RotorVibrationState};
 use crate::sim::degrade::{Degradation, Degrader};
 use crate::airframe::Airframe;
 use crate::airframes::RACER_5IN;
-use crate::control::stack::{HoldInputs, InnerLoop, OuterLoop, PositionHold, Tuning};
+use crate::control::stack::{HoldInputs, InnerInput, InnerLoop, OuterLoop, PositionHold, Tuning};
 use crate::sim::harness::{FailCause, Rates, FLYAWAY_MARGIN_M};
 use crate::sim::mag_sim::{MagSim, MagSimParams};
 use crate::sim::sensors::{BaroSim, GpsSim, NmeaAltitudeParams, RangeSim, RangeSimParams, Terrain, WindParams, WindSim};
@@ -231,6 +232,8 @@ pub struct EstScenario {
     pub plant: Airframe,
     /// Steady wind, world NED, m/s.
     pub wind_ned: [f32; 3],
+    /// Battery, props, vibration, telemetry and disturbance torque.
+    pub conditions: Conditions,
     pub start_alt: f32,
     /// Altitude target schedule: (time s, target m). Before the first edge
     /// the target is `start_alt`.
@@ -305,6 +308,7 @@ impl EstScenario {
             total_s: 20.0,
             plant: RACER_5IN,
             wind_ned: [0.0; 3],
+            conditions: Conditions::CALM,
             start_alt: 5.0,
             alt_steps: [(f32::INFINITY, 0.0); MAX_ALT_STEPS],
             n_alt_steps: 0,
@@ -546,6 +550,10 @@ pub fn run_traced(
 
     let mut sim = QuadSim::new_hovering(sc.plant, sc.start_alt);
     sim.wind_ned = sc.wind_ned;
+    sim.set_conditions(&sc.conditions);
+    let mut prop_wash = PropWashState::new(sc.conditions.prop_wash, seed ^ 0x9A5E_0000);
+    let mut vibration = RotorVibrationState::new(sc.conditions.vibration, 1.0 / dt);
+    let mut telemetry = EscTelemetry::new(sc.conditions.telemetry, seed ^ 0xE5C0_0000);
     if sc.start_yaw_deg != 0.0 {
         sim.set_attitude_deg(0.0, 0.0, sc.start_yaw_deg);
     }
@@ -624,7 +632,9 @@ pub fn run_traced(
     let mut yaw_i = 0usize;
 
     let mut outer_loop = OuterLoop::new(&sc.plant, tun, r.outer_dt());
-    let mut inner_loop = InnerLoop::new(&sc.plant, tun);
+    let mut delay = CommandDelay::new(sc.conditions.command_delay, [hover; 4]);
+    let mut inner_loop = InnerLoop::new(&sc.plant, tun, r.inner_hz());
+    inner_loop.start_airborne();
     let mut rate_sp = [0.0f32; 3];
 
     let mut alt_target = sc.start_alt;
@@ -676,8 +686,19 @@ pub fn run_traced(
             }
         }
 
+        let wash = prop_wash.tick(
+            sim.state.vz,
+            libm::sqrtf(sim.state.vx * sim.state.vx + sim.state.vy * sim.state.vy),
+            dt,
+        );
+        let (from, step_nm) = sc.conditions.torque_step;
+        sim.external_torque =
+            core::array::from_fn(|i| wash[i] + if t >= from { step_nm[i] } else { 0.0 });
+
         let truth = sim.read_imu();
-        let (g_raw, a_raw) = deg.imu(truth.gyro, truth.accel, dt);
+        let shake = vibration.tick(&sim.airframe, &sim.rotor_speed, dt);
+        let shaken = core::array::from_fn(|i| truth.gyro[i] + shake[i]);
+        let (g_raw, a_raw) = deg.imu(shaken, truth.accel, dt);
         let full_a = sc.accel_full_scale_g * G_MPS2;
         let mut a_clip = [0.0f32; 3];
         let mut g_clip = [0.0f32; 3];
@@ -1025,8 +1046,17 @@ pub fn run_traced(
         }
 
         let pid_gyro = if sc.control_on_truth { truth.gyro } else { gyro_corr };
-        let cmd = inner_loop.step(outer_loop.thrust(), rate_sp, pid_gyro, dt);
-        let motors = deg.motors(cmd.motors);
+        let cmd = inner_loop.step(&InnerInput {
+            thrust: outer_loop.thrust(),
+            rate_sp_dps: rate_sp,
+            gyro_dps: pid_gyro,
+            erpm_period_us: telemetry.exchange(&sim.airframe, &sim.rotor_speed),
+            specific_force: libm::sqrtf(
+                a_raw[0] * a_raw[0] + a_raw[1] * a_raw[1] + a_raw[2] * a_raw[2],
+            ),
+            dt,
+        });
+        let motors = deg.motors(delay.push(cmd.motors));
         motor_mean = (motors[0] + motors[1] + motors[2] + motors[3]) * 0.25;
         if motors.iter().any(|&m| m <= 0.001 || m >= 0.999) {
             out.rail_steps += 1;

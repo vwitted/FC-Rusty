@@ -665,6 +665,8 @@ fn main() -> ExitCode {
     let mut cmp: Option<(String, String)> = None;
     let mut base: Option<String> = None;
     let mut config: Option<String> = None;
+    let mut airframe: Option<String> = None;
+    let mut tuning: Option<String> = None;
     let mut i = 0;
     let next = |i: &mut usize| -> String {
         *i += 1;
@@ -675,6 +677,8 @@ fn main() -> ExitCode {
             "--detail" => detail = true,
             "--trace" => trace = true,
             "--suite" => suite = Some(next(&mut i)),
+            "--airframe" => airframe = Some(next(&mut i)),
+            "--tuning" => tuning = Some(next(&mut i)),
             "--params" => params = Some(next(&mut i)),
             "--baseline" => base = Some(next(&mut i)),
             "--compare" => {
@@ -684,6 +688,7 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 println!("usage: sim_eval <config.toml> | --suite <dir> [--params <file>] [--detail]");
+                println!("       [--airframe <name>] [--tuning <name>]   replace every scenario's own");
                 println!("       sim_eval --compare <old.json> <new.json> [--baseline <base.json>]");
                 return ExitCode::SUCCESS;
             }
@@ -696,6 +701,20 @@ fn main() -> ExitCode {
         return compare(&a, &b, base.as_deref());
     }
     let overrides = params.as_deref().map(parse_file).unwrap_or_default();
+    let load = |path: &str| {
+        let mut s = load_scenario(path, &overrides);
+        if let Some(n) = &airframe {
+            s.sc.plant = airframes::find(n)
+                .unwrap_or_else(|| die(&format!("--airframe: no airframe matches '{n}'")));
+        }
+        if let Some(n) = &tuning {
+            s.tun = airframes::tuning(&s.sc.plant, n).unwrap_or_else(|| {
+                die(&format!("--tuning: {} has no tuning '{n}'", s.sc.plant.name))
+            });
+            s.params.imu_filter.gyro_fc_hz = s.tun.gyro_fc_hz;
+        }
+        s
+    };
     if let Some(dir) = suite {
         let mut paths: Vec<_> = std::fs::read_dir(&dir)
             .unwrap_or_else(|e| die(&format!("{dir}: {e}")))
@@ -704,7 +723,7 @@ fn main() -> ExitCode {
             .collect();
         paths.sort();
         let scenarios: Vec<Scenario> =
-            paths.iter().map(|p| load_scenario(&p.to_string_lossy(), &overrides)).collect();
+            paths.iter().map(|p| load(&p.to_string_lossy())).collect();
         let scores: Vec<Score> = std::thread::scope(|scope| {
             let hs: Vec<_> =
                 scenarios.iter().map(|s| scope.spawn(move || run_scenario(s, detail))).collect();
@@ -720,7 +739,7 @@ fn main() -> ExitCode {
         return if all { ExitCode::SUCCESS } else { ExitCode::from(1) };
     }
     let Some(cfg) = config else { die("no config file (see --help)") };
-    let s = load_scenario(&cfg, &overrides);
+    let s = load(&cfg);
     if trace {
         // CSV of the first seed to stderr, every 10th outer tick (10 Hz).
         eprintln!("t,tilt_err,roll,pitch,roll_est,pitch_est,n,e,n_est,e_est,vn,ve,vn_est,ve_est,gacc_n,gacc_e,acc_n,acc_e,alt_err,upd,sf_x,sf_y,mirror_zx,mirror_zy");

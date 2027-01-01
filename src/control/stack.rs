@@ -17,6 +17,9 @@
 //! The firmware runs `OuterLoop` at 100 Hz and `InnerLoop` at 8 kHz in
 //! different tasks, which is why they are separate types.
 //!
+//! The rotor-speed loop (`Tuning::rotor_tau_s`) is an add-on that sits under
+//! either inner option.
+//!
 //! Units at these interfaces: angles and attitude rates in radians, rate
 //! setpoints and gyro in deg/s, thrust and motor commands normalised 0..=1.
 //! Signs: conventions.rs.
@@ -25,12 +28,15 @@
 
 use crate::airframe::Airframe;
 use crate::control::altitude::{AltitudeController, AltitudeGains};
+use crate::control::indi::{Indi, IndiInput, IndiTuning};
 use crate::control::mixer::{ControlDemand, Mixer, QUAD_X};
 use crate::control::modes::{nav_step, NavInputs, NavOutputs, NavState};
 use crate::control::mpc::{AttitudeMpc, MpcModel, MAX_CMD_RAD};
 use crate::control::pid::{PidGains, PidLimits, RatePidController};
 use crate::control::position::{PositionController, PositionGains};
+use crate::control::rotor::{lead, RotorState};
 
+const DEG2RAD: f32 = core::f32::consts::PI / 180.0;
 const RAD2DEG: f32 = 180.0 / core::f32::consts::PI;
 
 // ---- Selection ----
@@ -47,6 +53,9 @@ pub enum AttitudeKind {
 pub enum InnerKind {
     /// Rate PID into a mix matrix.
     Pid,
+    /// Angular-acceleration loop into constrained allocation
+    /// (control::indi). Needs rotor telemetry.
+    Indi,
 }
 
 /// Which controller occupies each slot.
@@ -109,6 +118,10 @@ pub struct Tuning {
     pub mpc: MpcTuning,
     pub angle_p: AnglePTuning,
     pub pid: PidTuning,
+    pub indi: IndiTuning,
+    /// Time constant the rotor-speed loop gives every motor, s. 0 is off:
+    /// throttle goes to the ESCs as computed. Needs rotor telemetry.
+    pub rotor_tau_s: f32,
 }
 
 impl Tuning {
@@ -134,6 +147,8 @@ impl Tuning {
             limits: PidLimits { integral_max: 0.3, output_max: 0.5, d_lpf_tau_s: 0.008 },
             geometry_mixer: true,
         },
+        indi: IndiTuning::BASE,
+        rotor_tau_s: 0.0,
     };
 }
 
@@ -307,63 +322,144 @@ impl OuterLoop {
 // ---- Inner slot: the 8 kHz half ----
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InnerInput {
+    /// Collective command, as a throttle.
+    pub thrust: f32,
+    pub rate_sp_dps: [f32; 3],
+    /// Gyro after the front-end low-pass (`Tuning::gyro_fc_hz`).
+    pub gyro_dps: [f32; 3],
+    /// Latest eRPM period per motor, microseconds; `None` where a frame was
+    /// lost.
+    pub erpm_period_us: [Option<f32>; 4],
+    /// Magnitude of the accelerometer reading, m/s².
+    pub specific_force: f32,
+    /// Time since the previous call, s.
+    pub dt: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InnerOutput {
     /// Normalised motor commands, 0..=1.
     pub motors: [f32; 4],
-    /// Roll, pitch and yaw demand before mixing. For traces.
+    /// Roll, pitch and yaw demand, for traces: mixer units from the PID,
+    /// N·m from INDI.
     pub torque: [f32; 3],
 }
 
-pub enum InnerLoop {
+enum InnerController {
     Pid { pid: RatePidController, mixer: Mixer<4> },
+    Indi(Indi),
+}
+
+pub struct InnerLoop {
+    model: Airframe,
+    controller: InnerController,
+    rotors: RotorState,
+    rotor_tau_s: f32,
 }
 
 impl InnerLoop {
-    pub fn new(model: &Airframe, tuning: &Tuning) -> Self {
-        match tuning.stack.inner {
+    /// `fs_hz` is the rate this loop is called at.
+    pub fn new(model: &Airframe, tuning: &Tuning, fs_hz: f32) -> Self {
+        let controller = match tuning.stack.inner {
             InnerKind::Pid => {
                 let t = &tuning.pid;
-                InnerLoop::Pid {
+                InnerController::Pid {
                     pid: RatePidController::new(t.rate, t.rate, t.yaw, t.limits),
                     mixer: if t.geometry_mixer { model.mixer() } else { QUAD_X },
                 }
             }
+            InnerKind::Indi => InnerController::Indi(Indi::new(
+                model,
+                &tuning.indi,
+                tuning.gyro_fc_hz,
+                fs_hz,
+                tuning.rotor_tau_s,
+            )),
+        };
+        Self {
+            model: *model,
+            controller,
+            rotors: RotorState::new(),
+            rotor_tau_s: tuning.rotor_tau_s,
         }
     }
 
-    /// One tick in flight. Airmode: torque is kept at the cost of thrust.
-    pub fn step(
-        &mut self,
-        thrust: f32,
-        rate_sp_dps: [f32; 3],
-        gyro_dps: [f32; 3],
-        dt: f32,
-    ) -> InnerOutput {
-        match self {
-            InnerLoop::Pid { pid, mixer } => {
-                let torque = pid.update(rate_sp_dps, gyro_dps, dt);
-                let demand =
-                    ControlDemand { thrust, roll: torque[0], pitch: torque[1], yaw: torque[2] };
-                InnerOutput { motors: mixer.apply(&demand).motors, torque }
+    /// Begin in flight with the rotors at hover. For sim runs.
+    pub fn start_airborne(&mut self) {
+        self.rotors.commanded([self.model.hover_speed(); 4]);
+        if let InnerController::Indi(c) = &mut self.controller {
+            c.start_airborne();
+        }
+    }
+
+    /// One tick in flight. Roll and pitch are kept at the cost of thrust.
+    pub fn step(&mut self, x: &InnerInput) -> InnerOutput {
+        let speed = self.rotors.update(&self.model, &x.erpm_period_us, x.dt);
+        match &mut self.controller {
+            InnerController::Pid { pid, mixer } => {
+                let torque = pid.update(x.rate_sp_dps, x.gyro_dps, x.dt);
+                let demand = ControlDemand {
+                    thrust: x.thrust,
+                    roll: torque[0],
+                    pitch: torque[1],
+                    yaw: torque[2],
+                };
+                let motors = mixer.apply(&demand).motors;
+                // Without the rotor loop the mixer's throttle is final.
+                let motors = if self.rotor_tau_s > 0.0 {
+                    let want = motors.map(|m| self.model.speed_curve.speed(m));
+                    self.drive(want, 0.0)
+                } else {
+                    self.rotors.commanded(motors.map(|m| self.model.speed_curve.speed(m)));
+                    motors
+                };
+                InnerOutput { motors, torque }
+            }
+            InnerController::Indi(c) => {
+                let collective = self.model.speed_curve.speed(x.thrust);
+                let want = c.step(&IndiInput {
+                    thrust: self.model.max_thrust * collective * collective,
+                    rate_sp: x.rate_sp_dps.map(|r| r * DEG2RAD),
+                    rate_dot_sp: [0.0; 3],
+                    rate: x.gyro_dps.map(|r| r * DEG2RAD),
+                    speed,
+                    specific_force: x.specific_force,
+                    dt: x.dt,
+                });
+                let torque = c.torque();
+                let floor = self.model.speed_curve.speed(c.idle_throttle());
+                InnerOutput { motors: self.drive(want, floor), torque }
             }
         }
+    }
+
+    /// Rotor speeds to throttles, through the rotor loop if it is on.
+    fn drive(&mut self, want: [f32; 4], floor: f32) -> [f32; 4] {
+        let cmd = lead(&self.model, self.rotor_tau_s, want, &self.rotors, floor);
+        self.rotors.commanded(cmd);
+        cmd.map(|s| self.model.speed_curve.throttle(s))
     }
 
     /// One tick armed but not yet flown: collective only, controller held
     /// in reset so that nothing winds up against the ground.
-    pub fn step_grounded(&mut self, thrust: f32) -> InnerOutput {
+    pub fn step_grounded(&mut self, x: &InnerInput) -> InnerOutput {
         self.reset();
-        match self {
-            InnerLoop::Pid { mixer, .. } => {
-                let demand = ControlDemand { thrust, roll: 0.0, pitch: 0.0, yaw: 0.0 };
-                InnerOutput { motors: mixer.apply_no_airmode(&demand).motors, torque: [0.0; 3] }
-            }
+        self.rotors.update(&self.model, &x.erpm_period_us, x.dt);
+        let demand = ControlDemand { thrust: x.thrust, roll: 0.0, pitch: 0.0, yaw: 0.0 };
+        let motors = match &self.controller {
+            InnerController::Pid { mixer, .. } => mixer.apply_no_airmode(&demand),
+            InnerController::Indi(_) => self.model.mixer().apply_no_airmode(&demand),
         }
+        .motors;
+        self.rotors.commanded(motors.map(|m| self.model.speed_curve.speed(m)));
+        InnerOutput { motors, torque: [0.0; 3] }
     }
 
     pub fn reset(&mut self) {
-        match self {
-            InnerLoop::Pid { pid, .. } => pid.reset(),
+        match &mut self.controller {
+            InnerController::Pid { pid, .. } => pid.reset(),
+            InnerController::Indi(c) => c.reset(),
         }
     }
 }
@@ -374,6 +470,43 @@ mod tests {
     use crate::airframes::{DEADCAT_7IN, RACER_5IN};
 
     const DT: f32 = 0.01;
+    const FS: f32 = 8000.0;
+
+    fn inner_loop(model: Airframe, inner: InnerKind) -> InnerLoop {
+        let t = Tuning { stack: Stack { inner, ..Tuning::BASE.stack }, ..Tuning::BASE };
+        InnerLoop::new(&model, &t, FS)
+    }
+
+    fn input(thrust: f32, rate_sp_dps: [f32; 3]) -> InnerInput {
+        InnerInput {
+            thrust,
+            rate_sp_dps,
+            gyro_dps: [0.0; 3],
+            erpm_period_us: [None; 4],
+            specific_force: 9.81,
+            dt: 1.0 / FS,
+        }
+    }
+
+    /// Both inner options must turn the same rate command into the same
+    /// motor pattern.
+    #[test]
+    fn inner_options_agree_on_direction() {
+        // Motors that speed up for +roll (left), +pitch (front), +yaw (CCW).
+        let up = [[2, 3], [1, 3], [1, 2]];
+        for inner in [InnerKind::Pid, InnerKind::Indi] {
+            for axis in 0..3 {
+                let mut l = inner_loop(RACER_5IN, inner);
+                l.start_airborne();
+                let mut r = [0.0; 3];
+                r[axis] = 20.0;
+                let m = l.step(&input(RACER_5IN.hover_throttle(), r)).motors;
+                let raised: f32 = up[axis].iter().map(|&i| m[i]).sum();
+                let total: f32 = m.iter().sum();
+                assert!(raised > 0.505 * total, "{inner:?} axis {axis}: {m:?}");
+            }
+        }
+    }
 
     fn with_attitude(kind: AttitudeKind) -> Tuning {
         Tuning { stack: Stack { attitude: kind, ..Tuning::BASE.stack }, ..Tuning::BASE }
@@ -468,23 +601,26 @@ mod tests {
     /// integrator must not carry anything into the take-off.
     #[test]
     fn grounded_inner_loop_has_no_torque_or_windup() {
-        let mut l = InnerLoop::new(&RACER_5IN, &Tuning::BASE);
-        for _ in 0..1000 {
-            l.step(0.3, [20.0, 0.0, 0.0], [0.0; 3], 125e-6);
+        for inner in [InnerKind::Pid, InnerKind::Indi] {
+            let mut l = inner_loop(RACER_5IN, inner);
+            for _ in 0..1000 {
+                l.step(&input(0.3, [20.0, 0.0, 0.0]));
+            }
+            let g = l.step_grounded(&input(0.04, [20.0, 0.0, 0.0]));
+            assert!(g.motors.iter().all(|&m| m == 0.04), "{inner:?} {:?}", g.motors);
+            let after = l.step(&input(0.3, [0.0; 3]));
+            assert!(after.torque.iter().all(|t| t.abs() < 1e-6), "{inner:?} {:?}", after.torque);
         }
-        let g = l.step_grounded(0.04);
-        assert!(g.motors.iter().all(|&m| m == 0.04), "{:?}", g.motors);
-        let after = l.step(0.3, [0.0; 3], [0.0; 3], 125e-6);
-        assert_eq!(after.torque, [0.0; 3]);
     }
 
     #[test]
     fn mixer_choice_is_honoured() {
         let mut t = Tuning::BASE;
-        let trimmed = InnerLoop::new(&DEADCAT_7IN, &t).step(0.5, [0.0; 3], [0.0; 3], 1e-3);
+        let level = input(0.5, [0.0; 3]);
+        let trimmed = InnerLoop::new(&DEADCAT_7IN, &t, FS).step(&level);
         assert!(trimmed.motors[0] > trimmed.motors[1], "rear carries more: {:?}", trimmed.motors);
         t.pid.geometry_mixer = false;
-        let flat = InnerLoop::new(&DEADCAT_7IN, &t).step(0.5, [0.0; 3], [0.0; 3], 1e-3);
+        let flat = InnerLoop::new(&DEADCAT_7IN, &t, FS).step(&level);
         assert_eq!(flat.motors, [0.5; 4]);
     }
 }

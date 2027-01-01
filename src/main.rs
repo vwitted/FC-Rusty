@@ -83,17 +83,21 @@ mod drivers {
     pub mod wt901b;
 }
 mod control {
+    pub mod allocation;
     pub mod altitude;
     pub mod arm_origin;
     pub mod arming;
     pub mod cal_led;
+    pub mod indi;
     pub mod mag_cal;
     pub mod mixer;
     pub mod modes;
     pub mod mpc;
     pub mod pid;
     pub mod position;
+    pub mod rotor;
     pub mod stack;
+    pub mod sync_filter;
 }
 mod accel_mirror;
 mod airframe;
@@ -148,7 +152,7 @@ use airframe::{Airframe, Source};
 use control::mixer::AirmodeGate;
 use control::modes::{CogGate, EntryState, FlightMode, ModeSelect, NavEvent, NavInputs, PosEstimate};
 use control::mpc::{MPC_DT, MPC_PERIOD_US};
-use control::stack::{InnerLoop, OuterLoop, Tuning};
+use control::stack::{InnerInput, InnerKind, InnerLoop, OuterLoop, Tuning};
 use drivers::baro::{self, BaroSample};
 use drivers::crsf::RcChannels;
 use drivers::dshot_bb_decode::BbTelemetry;
@@ -201,6 +205,16 @@ const FLIGHT_IMU_FILTER: ImuFilterParams =
 /// push-pull output fighting the ESC. Hence the `if DSHOT_BIDIR` branches
 /// in `control_loop` rather than an unconditional `send()`.
 const DSHOT_BIDIR: bool = true;
+
+// INDI and the rotor-speed loop act on measured rotor speed.
+const _: () = assert!(
+    DSHOT_BIDIR
+        || (matches!(FLIGHT_TUNING.stack.inner, InnerKind::Pid) && FLIGHT_TUNING.rotor_tau_s == 0.0),
+    "FLIGHT_TUNING needs rotor telemetry: set DSHOT_BIDIR"
+);
+
+/// Rate of the IMU and the inner loop, Hz.
+const INNER_HZ: f32 = 8000.0;
 
 // ---- Interrupt bindings ----
 
@@ -3837,7 +3851,12 @@ const TELEM_REPORT_FRAMES: u32 = 8000;
 async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
     defmt::info!("Fast inner loop started (8 kHz synced to IMU_DATA)");
 
-    let mut inner = InnerLoop::new(&FLIGHT_AIRFRAME, &FLIGHT_TUNING);
+    let mut inner = InnerLoop::new(&FLIGHT_AIRFRAME, &FLIGHT_TUNING, INNER_HZ);
+    // Replies to the previous frame. The ESCs answer each frame after it is
+    // sent, so a step always sees speeds one frame old.
+    let mut erpm_period_us = [None; 4];
+    // Longest controller step in the reporting window, CPU cycles.
+    let mut step_cyc_max: u32 = 0;
 
     // Seeded from the first DWT read; every later dt is measured (see loop).
     let mut last_cyc = cortex_m::peripheral::DWT::cycle_count();
@@ -3887,11 +3906,13 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
             let published = seq.wrapping_sub(rate_window_seq);
             let window_s = window_cyc as f32 / CORE_HZ;
             defmt::info!(
-                "control loop {=u32} Hz measured (nominal 8000), IMU {=u32} Hz, missed {=u32}",
+                "control loop {=u32} Hz measured (nominal 8000), IMU {=u32} Hz, missed {=u32}, step max {=f32} us",
                 (rate_iters as f32 / window_s) as u32,
                 (published as f32 / window_s) as u32,
                 published.saturating_sub(rate_iters),
+                step_cyc_max as f32 / (CORE_HZ / 1.0e6),
             );
+            step_cyc_max = 0;
             rate_iters = 0;
             rate_window_cyc = now_cyc;
             rate_window_seq = seq;
@@ -3908,16 +3929,28 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
         let airmode = airmode_gate.update(cmd.armed, cmd.thrust, AIRMODE_ACTIVATE_THROTTLE);
 
         if cmd.armed {
+            let a = imu.accel;
+            let input = InnerInput {
+                thrust: cmd.thrust,
+                rate_sp_dps: cmd.rate_sp_degs,
+                gyro_dps: imu.gyro,
+                erpm_period_us,
+                specific_force: libm::sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]),
+                dt,
+            };
+            let step_start = cortex_m::peripheral::DWT::cycle_count();
             let motor_outputs = if airmode {
                 // Airborne (throttle has crossed the floor this arm): full
                 // airmode keeps roll/pitch/yaw authority at low thrust.
-                inner.step(cmd.thrust, cmd.rate_sp_degs, imu.gyro, dt)
+                inner.step(&input)
             } else {
                 // Armed but still grounded (pre first throttle-up):
                 // collective only, controller held in reset so its
                 // integrator can't wind up before takeoff.
-                inner.step_grounded(cmd.thrust)
+                inner.step_grounded(&input)
             };
+            step_cyc_max = step_cyc_max
+                .max(cortex_m::peripheral::DWT::cycle_count().wrapping_sub(step_start));
 
             // `from_normalised` emits MotorStop for v ≤ 0; otherwise a
             // throttle frame. Bidir flag controls telem-bit + CRC.
@@ -3927,6 +3960,10 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
 
             if DSHOT_BIDIR {
                 let telemetry = dshot.send_and_decode(frames).await;
+                erpm_period_us = core::array::from_fn(|i| match telemetry[i] {
+                    BbTelemetry::Erpm { period_us } if period_us > 0 => Some(period_us as f32),
+                    _ => None,
+                });
 
                 // Aggregate, once a second, not four raw enums ten times a
                 // second.

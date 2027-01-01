@@ -34,17 +34,21 @@ pub mod airframe;
 pub mod airframes;
 
 pub mod control {
+    pub mod allocation;
     pub mod altitude;
     pub mod arm_origin;
     pub mod arming;
     pub mod cal_led;
+    pub mod indi;
     pub mod mag_cal;
     pub mod mixer;
     pub mod modes;
     pub mod pid;
     pub mod mpc;
     pub mod position;
+    pub mod rotor;
     pub mod stack;
+    pub mod sync_filter;
 }
 
 // Plant characterisation: the record format a capture writes, and the
@@ -97,6 +101,8 @@ pub mod sim {
     pub mod sensors;
     #[path = "mag_sim.rs"]
     pub mod mag_sim;
+    #[path = "conditions.rs"]
+    pub mod conditions;
     #[path = "degrade.rs"]
     pub mod degrade;
     #[path = "dual_imu.rs"]

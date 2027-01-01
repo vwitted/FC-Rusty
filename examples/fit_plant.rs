@@ -213,7 +213,7 @@ fn main() {
             );
             println!(
                 "  sim default is {} s — see Airframe::motor_tau",
-                RACER_5IN.motor_tau
+                RACER_5IN.mean_motor_tau()
             );
             if let (Some(u), Some(d)) = (
                 summarise_by(&all_fits, MAX_RESIDUAL, Dir::Up, |f| f.tau_omega_s),

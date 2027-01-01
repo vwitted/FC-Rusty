@@ -41,7 +41,7 @@ use fc_rusty::sim::harness::{
 };
 use fc_rusty::airframe::Airframe;
 use fc_rusty::airframes;
-use fc_rusty::control::stack::{AnglePTuning, AttitudeKind, Tuning};
+use fc_rusty::control::stack::{AnglePTuning, AttitudeKind, InnerKind, Tuning};
 
 /// Flight length. TOTAL_S overrides it, which matters for the wind axis:
 /// the position PD's natural frequency is about sqrt(kp) = 0.9 rad/s, a ~7 s
@@ -84,7 +84,7 @@ fn plant_params() -> Airframe {
         panic!("PLANT={name}: expected one of {:?}", airframes::ALL.iter().map(|a| a.name).collect::<Vec<_>>())
     });
     if let Some(v) = std::env::var("PLANT_TAU").ok().and_then(|v| v.parse().ok()) {
-        p.motor_tau = v;
+        p.motor_tau = [v; 4];
     }
     if let Some(v) = std::env::var("PLANT_THRUST").ok().and_then(|v| v.parse().ok()) {
         p.max_thrust = v;
@@ -236,6 +236,7 @@ fn harness_cfg(cfg: &Degradation, r: Rates, dual: bool) -> (HarnessCfg, Tuning) 
             ..plant
         },
         wind_ned: [env_f32("PLANT_WIND").unwrap_or(0.0), 0.0, 0.0],
+        conditions: fc_rusty::sim::conditions::Conditions::CALM,
         total_s: total_s(),
         target_alt: TARGET_ALT,
         trace_every_step: false,
@@ -321,6 +322,31 @@ fn tunables() -> Tuning {
     // The two are the same matrix on a symmetric plant.
     if std::env::var("FLAT_MIXER").is_ok() {
         t.pid.geometry_mixer = false;
+    }
+    // INNER=indi flies INDI. ROTOR_TAU_MS turns the rotor-speed loop on, for
+    // either inner option; INDI defaults to 15.
+    if let Ok(v) = std::env::var("INNER") {
+        t.stack.inner = match v.as_str() {
+            "pid" => InnerKind::Pid,
+            "indi" => InnerKind::Indi,
+            _ => panic!("INNER={v}: expected 'pid' or 'indi'"),
+        };
+        if t.stack.inner == InnerKind::Indi {
+            t.rotor_tau_s = 0.015;
+        }
+    }
+    if let Some(v) = env_f32("ROTOR_TAU_MS") {
+        t.rotor_tau_s = v * 1e-3;
+    }
+    if let Some(v) = env_f32("INDI_GAIN") {
+        t.indi.rate_gain[0] = v;
+        t.indi.rate_gain[1] = v;
+    }
+    if let Some(v) = env_f32("INDI_YAW_GAIN") {
+        t.indi.rate_gain[2] = v;
+    }
+    if let Some(v) = env_f32("INDI_SYNC_HZ") {
+        t.indi.sync_fc_hz = v;
     }
     // D_LPF_MS overrides the D-term filter constant (PidLimits::d_lpf_tau_s,
     // 8 ms in the firmware). It is the other phase lag inside the rate loop,
@@ -494,7 +520,7 @@ fn main() {
         };
         println!(
             "inner-rate trace: {:.0} Hz inner, {:.0} Hz outer, motor_tau {:.1} ms, window {} s",
-            rates.inner_hz(), rates.outer_hz(), h.plant.motor_tau * 1e3, win_s
+            rates.inner_hz(), rates.outer_hz(), h.plant.mean_motor_tau() * 1e3, win_s
         );
         println!("    t0  samples   flips   est_hz   |pid_roll|  rollrate_rms  sat_frac");
         for (t, cnt, f, a, rms, sf) in &rows {

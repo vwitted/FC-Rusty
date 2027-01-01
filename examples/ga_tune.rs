@@ -29,9 +29,11 @@
 // Usage:
 //   cargo run --release --example ga_tune --no-default-features \
 //        --target $(rustc -vV | sed -n 's/^host: //p')
+//   INNER=pid|pid-rotor|indi PLANT=deadcat GA_ROBUST=1
 //   GA_POP=48 GA_GENS=40 GA_SEED=7 GA_THREADS=8 ... (all optional)
 
-use fc_rusty::control::pid::{PidGains, PidLimits};
+use fc_rusty::airframe::Airframe;
+use fc_rusty::sim::conditions::{Battery, Conditions, RotorVibration, TelemetryFault};
 use fc_rusty::sim::degrade::{ChannelFault, Degradation};
 use fc_rusty::sim::dual_imu::DualImuConfig;
 use fc_rusty::sim::harness::{
@@ -39,7 +41,7 @@ use fc_rusty::sim::harness::{
 };
 use fc_rusty::sim::sensors::Rng;
 use fc_rusty::airframes;
-use fc_rusty::control::stack::{PidTuning, Tuning};
+use fc_rusty::control::stack::{InnerKind, Tuning};
 use core::derive;
 
 /// Flights are shorter than the sweep's 10 s: both disturbances land by 5 s,
@@ -49,23 +51,38 @@ const FLIGHT_S: f32 = 8.0;
 /// One gene, held in [0,1] and mapped onto its real range exponentially.
 /// Gains span orders of magnitude, so a linear genome would spend nearly all
 /// its resolution in the top decade and barely explore the bottom.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct Gene {
+    name: &'static str,
     lo: f32,
     hi: f32,
+    get: fn(&Tuning) -> f32,
+    set: fn(&mut Tuning, f32),
 }
 
 impl Gene {
-    const fn new(lo: f32, hi: f32) -> Self {
-        Self { lo, hi }
-    }
     fn decode(&self, x: f32) -> f32 {
         let x = x.clamp(0.0, 1.0);
         self.lo * (self.hi / self.lo).powf(x)
     }
+    fn encode(&self, v: f32) -> f32 {
+        ((v.max(self.lo) / self.lo).ln() / (self.hi / self.lo).ln()).clamp(0.0, 1.0)
+    }
 }
 
-const N_GENES: usize = 7;
+macro_rules! gene {
+    ($name:literal, $lo:expr, $hi:expr, $($field:tt)+) => {
+        Gene { name: $name, lo: $lo, hi: $hi, get: |t| t.$($field)+, set: |t, v| t.$($field)+ = v }
+    };
+}
+
+type Genome = Vec<f32>;
+
+/// What is being tuned: an inner loop, on its starting values.
+struct Search {
+    base: Tuning,
+    genes: Vec<Gene>,
+}
 
 /// Bounds bracket the firmware's current values so the incumbent sits
 /// inside and the search can go both up and down. kd's floor is
@@ -77,64 +94,72 @@ const N_GENES: usize = 7;
 /// represent its own answer and would have reported the floor as optimal.
 /// A bound that clips the result is worse than no search: it returns a
 /// confident number with no warning that it is pinned.
-const GENES: [Gene; N_GENES] = [
-    Gene::new(0.0002, 0.2),     // rate kp   (firmware 0.02)
-    Gene::new(2e-5, 0.05),      // rate ki   (firmware 0.005)
-    Gene::new(1e-6, 0.01),      // rate kd   (firmware 0.001)
-    Gene::new(0.003, 0.3),      // yaw kp    (firmware 0.03)
-    Gene::new(0.0002, 0.05),    // yaw ki    (firmware 0.005)
-    Gene::new(40.0, 2000.0),    // gyro fc   (firmware 150)
-    Gene::new(0.0005, 0.05),    // d_lpf tau (firmware 0.008)
+const PID_GENES: [Gene; 7] = [
+    gene!("rate_kp", 0.0002, 0.2, pid.rate.kp),
+    gene!("rate_ki", 2e-5, 0.05, pid.rate.ki),
+    gene!("rate_kd", 1e-6, 0.01, pid.rate.kd),
+    gene!("yaw_kp", 0.003, 0.3, pid.yaw.kp),
+    gene!("yaw_ki", 0.0002, 0.05, pid.yaw.ki),
+    gene!("gyro_fc", 40.0, 2000.0, gyro_fc_hz),
+    gene!("d_tau", 0.0005, 0.05, pid.limits.d_lpf_tau_s),
 ];
 
-const GENE_NAMES: [&str; N_GENES] =
-    ["rate_kp", "rate_ki", "rate_kd", "yaw_kp", "yaw_ki", "gyro_fc", "d_tau"];
+const ROTOR_GENE: Gene = gene!("rotor_tau", 0.006, 0.05, rotor_tau_s);
 
-fn to_tuning(g: &[f32; N_GENES]) -> Tuning {
-    Tuning {
-        pid: PidTuning {
-            rate: PidGains {
-                kp: GENES[0].decode(g[0]),
-                ki: GENES[1].decode(g[1]),
-                kd: GENES[2].decode(g[2]),
-            },
-            yaw: PidGains {
-                kp: GENES[3].decode(g[3]),
-                ki: GENES[4].decode(g[4]),
-                kd: 0.0,
-            },
-            limits: PidLimits {
-                integral_max: 0.3,
-                output_max: 0.5,
-                d_lpf_tau_s: GENES[6].decode(g[6]),
-            },
-            // Not a gene: FLAT_MIXER=1 asks what the gains look like
-            // without the collective trim.
-            geometry_mixer: std::env::var("FLAT_MIXER").is_err(),
-        },
-        gyro_fc_hz: GENES[5].decode(g[5]),
-        // Everything the search does not tune, the altitude gains included
-        // (see the header), stays at the baseline.
-        ..Tuning::BASE
+const INDI_GENES: [Gene; 5] = [
+    Gene {
+        name: "gain",
+        lo: 5.0,
+        hi: 200.0,
+        get: |t| t.indi.rate_gain[0],
+        set: |t, v| (t.indi.rate_gain[0], t.indi.rate_gain[1]) = (v, v),
+    },
+    gene!("yaw_gain", 2.0, 80.0, indi.rate_gain[2]),
+    gene!("sync_fc", 6.0, 150.0, indi.sync_fc_hz),
+    gene!("gyro_fc", 40.0, 2000.0, gyro_fc_hz),
+    ROTOR_GENE,
+];
+
+impl Search {
+    /// `INNER`: pid (the default), pid-rotor (PID over the rotor-speed
+    /// loop), or indi. FLAT_MIXER=1 asks what the PID gains look like
+    /// without the collective trim. Everything not in the gene list, the
+    /// altitude gains included (see the header), stays at the baseline.
+    fn from_env() -> Self {
+        let mut base = Tuning::BASE;
+        base.pid.geometry_mixer = std::env::var("FLAT_MIXER").is_err();
+        let inner = std::env::var("INNER").unwrap_or_else(|_| "pid".into());
+        let mut genes = PID_GENES.to_vec();
+        match inner.as_str() {
+            "pid" => {}
+            "pid-rotor" => {
+                base.rotor_tau_s = 0.02;
+                genes.push(ROTOR_GENE);
+            }
+            "indi" => {
+                base.stack.inner = InnerKind::Indi;
+                base.rotor_tau_s = 0.015;
+                genes = INDI_GENES.to_vec();
+            }
+            other => panic!("INNER={other}: expected pid, pid-rotor or indi"),
+        }
+        Self { base, genes }
     }
-}
 
-/// Invert the mapping, so the firmware's own values can be injected into the
-/// starting population. A search that cannot even represent the incumbent
-/// cannot be said to have beaten it.
-fn from_tuning(t: &Tuning) -> [f32; N_GENES] {
-    let enc = |gene: Gene, v: f32| {
-        ((v.max(gene.lo) / gene.lo).ln() / (gene.hi / gene.lo).ln()).clamp(0.0, 1.0)
-    };
-    [
-        enc(GENES[0], t.pid.rate.kp),
-        enc(GENES[1], t.pid.rate.ki),
-        enc(GENES[2], t.pid.rate.kd),
-        enc(GENES[3], t.pid.yaw.kp),
-        enc(GENES[4], t.pid.yaw.ki),
-        enc(GENES[5], t.gyro_fc_hz),
-        enc(GENES[6], t.pid.limits.d_lpf_tau_s),
-    ]
+    fn decode(&self, g: &[f32]) -> Tuning {
+        let mut t = self.base;
+        for (gene, x) in self.genes.iter().zip(g) {
+            (gene.set)(&mut t, gene.decode(*x));
+        }
+        t
+    }
+
+    /// Invert the mapping, so the starting values can be injected into the
+    /// population. A search that cannot even represent the incumbent cannot
+    /// be said to have beaten it.
+    fn encode(&self, t: &Tuning) -> Genome {
+        self.genes.iter().map(|g| g.encode((g.get)(t))).collect()
+    }
 }
 
 // ---- Fitness ----------------------------------------------------------
@@ -155,10 +180,14 @@ struct Case {
     roll0_deg: f32,
     /// Target altitude, metres. 0 keeps the shared config's.
     alt_m: f32,
+    conditions: Conditions,
+    /// The real aircraft's inertia and thrust, relative to what the
+    /// controllers were told.
+    truth: (f32, f32),
 }
 
 fn case(deg: Degradation, seed: u64) -> Case {
-    Case { deg, seed, cmd: AttitudeStep::NONE, roll0_deg: 0.0, alt_m: 0.0 }
+    Case { deg, seed, cmd: AttitudeStep::NONE, roll0_deg: 0.0, alt_m: 0.0, conditions: Conditions::CALM, truth: (1.0, 1.0) }
 }
 
 /// Start rolled past level and require recovery, with height to do it in.
@@ -171,7 +200,7 @@ fn case(deg: Degradation, seed: u64) -> Case {
 /// failures at ki 0.25). A wound-up integrator is only expensive when the
 /// error has been large for a while, and nothing here asked for that.
 fn upset(roll0_deg: f32, deg: Degradation, seed: u64) -> Case {
-    Case { deg, seed, cmd: AttitudeStep::NONE, roll0_deg, alt_m: 100.0 }
+    Case { roll0_deg, alt_m: 100.0, ..case(deg, seed) }
 }
 
 impl Case {
@@ -181,6 +210,16 @@ impl Case {
         HarnessCfg {
             cmd: self.cmd,
             initial_attitude_deg: [self.roll0_deg, 0.0, 0.0],
+            plant: Airframe {
+                inertia: h.plant.inertia.map(|i| i * self.truth.0),
+                max_thrust: h.plant.max_thrust * self.truth.1,
+                ..h.plant
+            },
+            // The command delay is a property of the board, not the case.
+            conditions: Conditions {
+                command_delay: h.conditions.command_delay,
+                ..self.conditions
+            },
             target_alt: if self.alt_m > 0.0 { self.alt_m } else { h.target_alt },
             ..*h
         }
@@ -192,16 +231,62 @@ impl Case {
 /// integrator for its overshoot.
 fn tracked(deg: Degradation, seed: u64, roll: f32) -> Case {
     Case {
-        deg,
-        seed,
         cmd: AttitudeStep {
             at_s: 5.5,
             roll_deg: roll,
             pitch_deg: 0.0,
             return_at_s: 7.0,
         },
-        roll0_deg: 0.0,
-        alt_m: 0.0,
+        ..case(deg, seed)
+    }
+}
+
+/// Conditions that separate the inner loops, added with GA_ROBUST=1: a
+/// steady torque, rotor-borne vibration, lost telemetry, a damaged prop, a
+/// low battery, and an aircraft unlike its description. Off by default so
+/// that recorded results stay comparable.
+fn robust(h: &HarnessCfg, seed: u64, holdout: bool) -> Vec<Case> {
+    if !is_robust() {
+        return Vec::new();
+    }
+    let plain = || case(Degradation::none(), seed);
+    let with = |c: Conditions| Case { conditions: c, ..plain() };
+    let truth = |inertia: f32, thrust: f32| Case { truth: (inertia, thrust), ..plain() };
+    // Torque by the angular acceleration it causes, so it suits any frame.
+    let push = |rad_s2: f32, axis: usize| {
+        let mut t = [0.0; 3];
+        t[axis] = rad_s2 * h.plant.inertia[axis];
+        with(Conditions { torque_step: (4.0, t), ..Conditions::CALM })
+    };
+    let vibration = |amp_dps: f32, mode: (f32, f32)| {
+        let v = RotorVibration { amp_dps, second: 0.5, mode };
+        with(Conditions { vibration: v, ..Conditions::CALM })
+    };
+    let lost = |loss: f32, dead| {
+        with(Conditions { telemetry: TelemetryFault { loss, dead }, ..Conditions::CALM })
+    };
+    let prop = |m: usize, s: f32| {
+        let mut p = [1.0; 4];
+        p[m] = s;
+        with(Conditions { prop_scale: p, ..Conditions::CALM })
+    };
+    let battery = |open_circuit: f32, sag_at_full: f32| {
+        with(Conditions { battery: Battery { open_circuit, sag_at_full }, ..Conditions::CALM })
+    };
+    if holdout {
+        vec![
+            push(40.0, 1), push(-20.0, 0), push(5.0, 2),
+            vibration(3.0, (90.0, 4.0)), lost(0.10, None), lost(0.0, Some(0)),
+            prop(0, 0.85), battery(0.90, 0.10),
+            truth(1.25, 0.85), truth(0.75, 1.15), truth(1.25, 1.15),
+        ]
+    } else {
+        vec![
+            push(30.0, 0), push(-30.0, 1), push(8.0, 2),
+            vibration(2.0, (120.0, 5.0)), lost(0.05, None), lost(0.0, Some(1)),
+            prop(2, 0.8), battery(0.86, 0.15),
+            truth(1.3, 0.8), truth(0.7, 1.2), truth(1.3, 1.0), truth(1.0, 0.8),
+        ]
     }
 }
 
@@ -220,7 +305,7 @@ fn vib(amp: f32, hz: f32) -> ChannelFault {
 /// What the search is scored on. Spread deliberately: clean, noise,
 /// vibration at two frequencies, a weak motor. Optimising only the clean
 /// case yields gains that hover beautifully and fall over on a gust.
-fn training_set() -> Vec<Case> {
+fn training_set(h: &HarnessCfg) -> Vec<Case> {
     let mut v = Vec::new();
     for seed in [1u64, 2] {
         v.push(case(Degradation::none(), seed));
@@ -254,6 +339,7 @@ fn training_set() -> Vec<Case> {
         // Tracking: these are what stop the search buying quiet with lag.
         v.push(tracked(Degradation::none(), seed, 20.0));
         v.push(tracked(gyro(noise(2.0)), seed, 30.0));
+        v.extend(robust(h, seed, false));
     }
     v
 }
@@ -261,7 +347,7 @@ fn training_set() -> Vec<Case> {
 /// Never seen by the search. Different frequencies, amplitudes and seeds.
 /// If holdout tracks training the result generalises; if it does not, the
 /// run is overfitted and the answer should be thrown away.
-fn holdout_set() -> Vec<Case> {
+fn holdout_set(h: &HarnessCfg) -> Vec<Case> {
     let mut v = Vec::new();
     for seed in [101u64, 102] {
         v.push(case(gyro(noise(2.0)), seed));
@@ -285,6 +371,7 @@ fn holdout_set() -> Vec<Case> {
         ));
         v.push(tracked(Degradation::none(), seed, 15.0));
         v.push(tracked(gyro(vib(4.0, 120.0)), seed, 25.0));
+        v.extend(robust(h, seed, true));
     }
     v
 }
@@ -312,11 +399,32 @@ fn cost(m: &Metrics, total_s: f32) -> f64 {
     }
 }
 
+/// GA_ROBUST=1 adds the conditions in `robust` and scores differently.
+fn is_robust() -> bool {
+    std::env::var("GA_ROBUST").is_ok()
+}
+
 fn evaluate(h: &HarnessCfg, tun: &Tuning, cases: &[Case]) -> f64 {
+    let robust = is_robust();
     let mut total = 0.0;
     for c in cases {
         let hc = c.cfg(h);
-        total += cost(&run_case(&hc, tun, c.deg, c.seed, None), h.total_s);
+        let m = run_case(&hc, tun, c.deg, c.seed, None);
+        let cost = cost(&m, h.total_s);
+        total += if !robust {
+            cost
+        } else if m.failed_at.is_some() {
+            20.0 + cost / 1000.0
+        } else {
+            // The logarithm gives every case a say. A plain mean is mostly
+            // the upset recoveries, whose error is a hundred times larger
+            // however well they go, and it bought them with a rotor loop
+            // and gains no ESC would survive. Chatter is charged for the
+            // same reason: 1 % of full throttle costs as much as a degree
+            // of peak error. Yaw counts at a tenth of roll and pitch; left
+            // out, the search sets the yaw gains to their floors.
+            (1.0 + cost + (m.chatter / 0.003 + m.yaw_rms / 0.5) as f64).ln()
+        };
     }
     total / cases.len() as f64
 }
@@ -342,7 +450,7 @@ fn env_usize(k: &str, d: usize) -> usize {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
-fn tournament(pop: &[([f32; N_GENES], f64)], rng: &mut Rng, k: usize) -> [f32; N_GENES] {
+fn tournament(pop: &[(Genome, f64)], rng: &mut Rng, k: usize) -> Genome {
     let mut best = (rng.uniform() * pop.len() as f32) as usize % pop.len();
     for _ in 1..k {
         let c = (rng.uniform() * pop.len() as f32) as usize % pop.len();
@@ -350,7 +458,7 @@ fn tournament(pop: &[([f32; N_GENES], f64)], rng: &mut Rng, k: usize) -> [f32; N
             best = c;
         }
     }
-    pop[best].0
+    pop[best].0.clone()
 }
 
 /// Score one explicit candidate instead of searching.
@@ -359,20 +467,18 @@ fn tournament(pop: &[([f32; N_GENES], f64)], rng: &mut Rng, k: usize) -> [f32; N
 /// a hand-built compromise (take the genes a search agrees on, keep the
 /// firmware's where it does not) is exactly the sort of thing that must be
 /// measured rather than assumed -- it is a set the GA itself never evaluated.
-fn eval_mode(h: &HarnessCfg, train: &[Case], hold: &[Case]) {
-    let mut t = Tuning::BASE;
-    let g = |k: &str, d: f32| env_f32(k, d);
-    t.pid.rate.kp = g("EVAL_KP", t.pid.rate.kp);
-    t.pid.rate.ki = g("EVAL_KI", t.pid.rate.ki);
-    t.pid.rate.kd = g("EVAL_KD", t.pid.rate.kd);
-    t.pid.yaw.kp = g("EVAL_YAW_KP", t.pid.yaw.kp);
-    t.pid.yaw.ki = g("EVAL_YAW_KI", t.pid.yaw.ki);
-    t.gyro_fc_hz = g("EVAL_FC", t.gyro_fc_hz);
-    t.pid.limits.d_lpf_tau_s = g("EVAL_DTAU", t.pid.limits.d_lpf_tau_s);
+fn eval_mode(h: &HarnessCfg, search: &Search, train: &[Case], hold: &[Case]) {
+    let mut t = search.base;
+    for g in &search.genes {
+        let v = env_f32(&format!("EVAL_{}", g.name.to_uppercase()), (g.get)(&t));
+        (g.set)(&mut t, v);
+    }
 
-    println!("candidate: kp {:.6} ki {:.6} kd {:.6} yaw_kp {:.6} yaw_ki {:.6} fc {:.1} d_tau {:.5}",
-             t.pid.rate.kp, t.pid.rate.ki, t.pid.rate.kd, t.pid.yaw.kp, t.pid.yaw.ki,
-             t.gyro_fc_hz, t.pid.limits.d_lpf_tau_s);
+    print!("candidate:");
+    for g in &search.genes {
+        print!(" {} {:.6}", g.name, (g.get)(&t));
+    }
+    println!();
     println!("  train   {:8.2}  ({}/{} survive)",
              evaluate(h, &t, train), survived(h, &t, train), train.len());
     println!("  holdout {:8.2}  ({}/{} survive)",
@@ -405,7 +511,7 @@ fn main() {
     if let Some(v) = std::env::var("PLANT_INERTIA").ok().and_then(|v| v.parse().ok()) {
         plant.inertia = [v, v, v * 2.0];
     }
-    let h = HarnessCfg {
+    let mut h = HarnessCfg {
         total_s: FLIGHT_S,
         target_alt: 5.0,
         // A raised-cosine gust rather than a state poke: the search should
@@ -420,45 +526,46 @@ fn main() {
         ..HarnessCfg::firmware_rates(plant)
     };
 
-    // GA_EVAL="kp,ki,kd,yaw_kp,yaw_ki,gyro_fc,d_tau" scores one genome
-    // against train and holdout and exits, so two rival answers can be
-    // compared on the SAME fitness the search uses. Without this the only
-    // way to compare was the sweep, which asks a different question and
-    // therefore cannot settle whether a search under-performed or was
-    // merely asked the wrong thing.
+    if is_robust() {
+        // A DShot frame takes 28 us to send and the ESC acts on its own
+        // schedule after that.
+        h.conditions.command_delay = 3;
+    }
+
+    let search = Search::from_env();
+    let names: Vec<&str> = search.genes.iter().map(|g| g.name).collect();
+
+    // GA_EVAL="v,v,..." scores one genome, in gene order, against train and
+    // holdout and exits, so two rival answers can be compared on the SAME
+    // fitness the search uses. The sweep asks a different question and
+    // cannot settle whether a search under-performed or was merely asked the
+    // wrong thing.
     if let Ok(spec) = std::env::var("GA_EVAL") {
         let vals: Vec<f32> = spec
             .split(',')
-            .map(|t| t.trim().parse().expect("GA_EVAL: expected 7 comma-separated numbers"))
+            .map(|t| t.trim().parse().expect("GA_EVAL: expected comma-separated numbers"))
             .collect();
-        assert_eq!(vals.len(), N_GENES, "GA_EVAL needs {N_GENES} values: {}", GENE_NAMES.join(","));
-        let t = Tuning {
-            pid: PidTuning {
-                rate: PidGains { kp: vals[0], ki: vals[1], kd: vals[2] },
-                yaw: PidGains { kp: vals[3], ki: vals[4], kd: 0.0 },
-                limits: PidLimits { integral_max: 0.3, output_max: 0.5, d_lpf_tau_s: vals[6] },
-                geometry_mixer: std::env::var("FLAT_MIXER").is_err(),
-            },
-            gyro_fc_hz: vals[5],
-            ..Tuning::BASE
-        };
-        let (tr, ho) = (training_set(), holdout_set());
+        assert_eq!(vals.len(), names.len(), "GA_EVAL needs {}", names.join(","));
+        let mut t = search.base;
+        for (g, v) in search.genes.iter().zip(vals) {
+            (g.set)(&mut t, v);
+        }
+        let (tr, ho) = (training_set(&h), holdout_set(&h));
         println!("GA_EVAL  train {:8.2} ({}/{})   holdout {:8.2} ({}/{})",
                  evaluate(&h, &t, &tr), survived(&h, &t, &tr), tr.len(),
                  evaluate(&h, &t, &ho), survived(&h, &t, &ho), ho.len());
         return;
     }
 
-    let train = training_set();
-    let hold = holdout_set();
+    let train = training_set(&h);
+    let hold = holdout_set(&h);
 
     if std::env::args().any(|a| a == "--eval") {
-        eval_mode(&h, &train, &hold);
+        eval_mode(&h, &search, &train, &hold);
         return;
     }
 
-    let mut base = Tuning::BASE;
-    base.pid.geometry_mixer = std::env::var("FLAT_MIXER").is_err();
+    let base = search.base;
     let base_train = evaluate(&h, &base, &train);
     let base_hold = evaluate(&h, &base, &hold);
 
@@ -477,17 +584,17 @@ fn main() {
     // Seed the population with the incumbent plus random genomes. Including
     // the firmware's own values means "the GA beat it" is a real comparison
     // rather than an artefact of the incumbent being unrepresentable.
-    let mut genomes: Vec<[f32; N_GENES]> = Vec::with_capacity(pop_size);
-    genomes.push(from_tuning(&base));
+    let mut genomes: Vec<Genome> = Vec::with_capacity(pop_size);
+    genomes.push(search.encode(&base));
     while genomes.len() < pop_size {
-        let mut g = [0.0f32; N_GENES];
+        let mut g = vec![0.0f32; names.len()];
         for x in g.iter_mut() {
             *x = rng.uniform();
         }
         genomes.push(g);
     }
 
-    let mut best_overall = (from_tuning(&base), base_train);
+    let mut best_overall = (search.encode(&base), base_train);
     // Generation at which the incumbent was last beaten by more than a
     // rounding error, for the stall warning at the end.
     let mut last_gain_gen: usize = 0;
@@ -501,12 +608,12 @@ fn main() {
             std::thread::scope(|s| {
                 let mut handles = Vec::new();
                 for (ci, gs) in genomes.chunks(chunk).enumerate() {
-                    let h = &h;
+                    let (h, search) = (&h, &search);
                     let train = &train;
                     handles.push(s.spawn(move || {
                         let v: Vec<f64> = gs
                             .iter()
-                            .map(|g| evaluate(h, &to_tuning(g), train))
+                            .map(|g| evaluate(h, &search.decode(g), train))
                             .collect();
                         (ci * chunk, v)
                     }));
@@ -519,8 +626,8 @@ fn main() {
             out
         };
 
-        let mut pop: Vec<([f32; N_GENES], f64)> =
-            genomes.iter().copied().zip(scores.iter().copied()).collect();
+        let mut pop: Vec<(Genome, f64)> =
+            genomes.iter().cloned().zip(scores.iter().copied()).collect();
         pop.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
 
         if pop[0].1 < best_overall.1 {
@@ -529,10 +636,10 @@ fn main() {
             if pop[0].1 < best_overall.1 * 0.999 {
                 last_gain_gen = generation;
             }
-            best_overall = pop[0];
+            best_overall = pop[0].clone();
         }
 
-        let bt = to_tuning(&pop[0].0);
+        let bt = search.decode(&pop[0].0);
         println!("{:>4} {:>10.2} {:>10.2} {:>7}/{:<2} {:>7}/{:<2}",
                  generation, pop[0].1, evaluate(&h, &bt, &hold),
                  survived(&h, &bt, &train), train.len(),
@@ -540,14 +647,14 @@ fn main() {
 
         // Next generation: elitism + tournament + uniform crossover +
         // gaussian mutation in genome space.
-        let mut next: Vec<[f32; N_GENES]> = Vec::with_capacity(pop_size);
-        next.push(pop[0].0);
-        next.push(pop[1].0);
+        let mut next: Vec<Genome> = Vec::with_capacity(pop_size);
+        next.push(pop[0].0.clone());
+        next.push(pop[1].0.clone());
         while next.len() < pop_size {
             let a = tournament(&pop, &mut rng, 3);
             let b = tournament(&pop, &mut rng, 3);
-            let mut c = [0.0f32; N_GENES];
-            for i in 0..N_GENES {
+            let mut c = vec![0.0f32; names.len()];
+            for i in 0..names.len() {
                 c[i] = if rng.uniform() < 0.5 { a[i] } else { b[i] };
                 c[i] = (c[i] + rng.normal() * mut_sigma).clamp(0.0, 1.0);
             }
@@ -556,13 +663,13 @@ fn main() {
         genomes = next;
     }
 
-    let best = to_tuning(&best_overall.0);
+    let best = search.decode(&best_overall.0);
     println!();
     println!("=== best genome ===");
-    for (i, name) in GENE_NAMES.iter().enumerate() {
-        println!("  {:<8} {:>12.6}   (firmware {:>10.6})",
-                 name, GENES[i].decode(best_overall.0[i]),
-                 GENES[i].decode(from_tuning(&base)[i]));
+    let start = search.encode(&base);
+    for (i, g) in search.genes.iter().enumerate() {
+        println!("  {:<9} {:>12.6}   (start {:>10.6})",
+                 g.name, g.decode(best_overall.0[i]), g.decode(start[i]));
     }
     println!();
     println!("             train {:8.2} ({}/{})   holdout {:8.2} ({}/{})",
@@ -577,7 +684,7 @@ fn main() {
     // is missing a cost, not that the bound is wrong. The first version of
     // this tool pinned gyro_fc, d_tau and ki because nothing in the score
     // penalised lag or windup. Say so rather than leaving it to be noticed.
-    let pinned: Vec<&str> = GENE_NAMES
+    let pinned: Vec<&str> = names
         .iter()
         .enumerate()
         .filter(|(i, _)| best_overall.0[*i] < 0.01 || best_overall.0[*i] > 0.99)

@@ -12,8 +12,9 @@ use crate::airframe::Airframe;
 use crate::control::modes::{FlightMode, NavInputs, PosEstimate};
 use crate::control::mpc::MPC_DT;
 use crate::control::position::PositionGains;
-use crate::control::stack::{HoldInputs, InnerLoop, OuterLoop, PositionHold, Tuning};
+use crate::control::stack::{HoldInputs, InnerInput, InnerLoop, OuterLoop, PositionHold, Tuning};
 use crate::imu_filter::Biquad;
+use crate::sim::conditions::{CommandDelay, Conditions, EscTelemetry, PropWashState, RotorVibrationState};
 use crate::sim::degrade::{Degradation, Degrader};
 use crate::sim::sensors::GpsSim;
 use crate::sim::dual_imu::{DualImu, DualImuConfig};
@@ -106,6 +107,11 @@ pub struct Metrics {
     pub pos_rms: f32,
     pub pos_max: f32,
     pub air_frac: f32,
+    /// RMS of the motor command above about 30 Hz, as a fraction of full
+    /// throttle: what heats motors and ESCs without moving the aircraft.
+    pub chatter: f32,
+    /// RMS heading error, deg. `att_rms` covers roll and pitch only.
+    pub yaw_rms: f32,
     /// Final gyro-bias estimate magnitude, deg/s. Only meaningful with
     /// `use_estimator`. True bias is zero unless degradation injects one,
     /// so any value here is the estimator having absorbed something that
@@ -137,7 +143,7 @@ impl Metrics {
         Self {
             att_rms: f32::NAN, att_max: f32::NAN, alt_rms: f32::NAN,
             pos_rms: f32::NAN, pos_max: f32::NAN,
-            air_frac: f32::NAN, gyro_bias_dps: f32::NAN,
+            air_frac: f32::NAN, chatter: f32::NAN, yaw_rms: f32::NAN, gyro_bias_dps: f32::NAN,
             recovered_at: None, alt_min: f32::NAN,
             failed_at: Some((t, cause)),
         }
@@ -185,6 +191,8 @@ pub struct HarnessCfg {
     pub model: Airframe,
     /// Steady wind, world NED, m/s.
     pub wind_ned: [f32; 3],
+    /// Battery, props, vibration, telemetry and disturbance torque.
+    pub conditions: Conditions,
     pub total_s: f32,
     pub target_alt: f32,
     /// Spread the disturbances over this many ms; 0 = instantaneous poke.
@@ -346,6 +354,7 @@ impl HarnessCfg {
             plant,
             model: plant,
             wind_ned: [0.0; 3],
+            conditions: Conditions::CALM,
             total_s: 10.0,
             target_alt: 5.0,
             trace_every_step: false,
@@ -465,6 +474,10 @@ pub fn run_case(
     let r = h.rates;
     let mut sim = QuadSim::new_hovering(h.plant, h.target_alt);
     sim.wind_ned = h.wind_ned;
+    sim.set_conditions(&h.conditions);
+    let mut prop_wash = PropWashState::new(h.conditions.prop_wash, seed ^ 0x9A5E_0000);
+    let mut vibration = RotorVibrationState::new(h.conditions.vibration, r.inner_hz());
+    let mut telemetry = EscTelemetry::new(h.conditions.telemetry, seed ^ 0xE5C0_0000);
     let upset = h.initial_attitude_deg != [0.0; 3] || h.initial_rates_dps != [0.0; 3];
     if h.initial_rates_dps != [0.0; 3] {
         sim.state.roll_rate = h.initial_rates_dps[0];
@@ -496,7 +509,8 @@ pub fn run_case(
 
     let tuning = Tuning { position: tilt_gains(tun.position, h.pos_tilt_gate), ..*tun };
     let mut outer = OuterLoop::new(&h.model, &tuning, r.outer_dt());
-    let mut inner = InnerLoop::new(&h.model, &tuning);
+    let mut inner = InnerLoop::new(&h.model, &tuning, r.inner_hz());
+    inner.start_airborne();
     // For firmware_mode. The other paths pass their target to `hold`.
     outer.nav.alt_target = h.target_alt;
     if h.skip_rescue_levelling {
@@ -535,6 +549,12 @@ pub fn run_case(
     let mut att_max = 0.0f32;
     let mut air_steps = 0usize;
     let mut trace_due = false;
+    let hover = h.plant.hover_throttle();
+    let mut delay = CommandDelay::new(h.conditions.command_delay, [hover; 4]);
+    let slow = (2.0 * PI * 30.0 * r.dt).min(1.0);
+    let mut slow_cmd = [hover; 4];
+    let mut chatter_sq = 0.0f64;
+    let mut yaw_sq = 0.0f64;
 
     for step in 0..steps {
         let t = step as f32 * r.dt;
@@ -599,7 +619,20 @@ pub fn run_case(
             }
         }
 
-        let truth = sim.read_imu();
+        let wash = prop_wash.tick(
+            sim.state.vz,
+            libm::sqrtf(sim.state.vx * sim.state.vx + sim.state.vy * sim.state.vy),
+            r.dt,
+        );
+        let (from, step_nm) = h.conditions.torque_step;
+        sim.external_torque =
+            core::array::from_fn(|i| wash[i] + if t >= from { step_nm[i] } else { 0.0 });
+
+        let mut truth = sim.read_imu();
+        let shake = vibration.tick(&sim.airframe, &sim.rotor_speed, r.dt);
+        for i in 0..3 {
+            truth.gyro[i] += shake[i];
+        }
         let (gyro_raw, angle_err) = if h.dual {
             dual_imu.read(truth.gyro, truth.accel, r.dt).0
         } else {
@@ -785,8 +818,21 @@ pub fn run_case(
                 .rate_sp_dps;
         }
 
-        let cmd = inner.step(outer.thrust(), rate_sp_degs, gyro, r.dt);
-        let motors = deg.motors(cmd.motors);
+        let sf = truth.accel;
+        let cmd = inner.step(&InnerInput {
+            thrust: outer.thrust(),
+            rate_sp_dps: rate_sp_degs,
+            gyro_dps: gyro,
+            erpm_period_us: telemetry.exchange(&sim.airframe, &sim.rotor_speed),
+            specific_force: libm::sqrtf(sf[0] * sf[0] + sf[1] * sf[1] + sf[2] * sf[2]),
+            dt: r.dt,
+        });
+        for i in 0..4 {
+            slow_cmd[i] += (cmd.motors[i] - slow_cmd[i]) * slow;
+            let fast = cmd.motors[i] - slow_cmd[i];
+            chatter_sq += (fast * fast) as f64 / 4.0;
+        }
+        let motors = deg.motors(delay.push(cmd.motors));
 
         if trace_due {
             trace_due = false;
@@ -852,6 +898,9 @@ pub fn run_case(
             divergence_armed = true; // losing it again now counts
         }
         att_max = att_max.max(att);
+        // The reference heading is the starting one in every path.
+        let ye = libm::remainderf(sim.state.yaw - h.initial_attitude_deg[2], 360.0);
+        yaw_sq += (ye * ye) as f64;
         att_sq += (att * att) as f64;
         let ae = alt - h.target_alt;
         alt_sq += (ae * ae) as f64;
@@ -868,6 +917,8 @@ pub fn run_case(
         pos_rms: libm::sqrt(pos_sq / n) as f32,
         pos_max,
         air_frac: air_steps as f32 / steps as f32,
+        chatter: libm::sqrt(chatter_sq / n) as f32,
+        yaw_rms: libm::sqrt(yaw_sq / n) as f32,
         gyro_bias_dps: mekf
             .as_ref()
             .map(|m| {
@@ -917,7 +968,7 @@ mod tests {
     fn every_stack_combination_flies() {
         use crate::control::stack::{AttitudeKind, InnerKind, Stack};
         for attitude in [AttitudeKind::Mpc, AttitudeKind::AngleP] {
-            for inner in [InnerKind::Pid] {
+            for inner in [InnerKind::Pid, InnerKind::Indi] {
                 let mut tun = Tuning { stack: Stack { attitude, inner }, ..Tuning::BASE };
                 tun.pid.rate = crate::control::pid::PidGains { kp: 0.009, ki: 0.005, kd: 0.00015 };
                 let h = HarnessCfg { total_s: 4.0, pos_hold: true, ..HarnessCfg::firmware_rates(RACER_5IN) };
@@ -934,5 +985,35 @@ mod tests {
         let h = HarnessCfg { total_s: 6.0, pos_hold: true, ..HarnessCfg::firmware_rates(DEADCAT_7IN) };
         let m = run_case(&h, &TUNING_GA_V2, Degradation::none(), 1, None);
         assert!(m.failed_at.is_none() && m.att_rms < 2.0, "{m:?}");
+    }
+
+    fn indi(t: Tuning) -> Tuning {
+        use crate::control::stack::{InnerKind, Stack};
+        let t = Tuning { stack: Stack { inner: InnerKind::Indi, ..t.stack }, ..t };
+        Tuning { rotor_tau_s: 0.015, ..t }
+    }
+
+    /// INDI flies the real airframe, untuned, through the conditions that
+    /// act on its sensors and its model. Each was a way for it to fail.
+    #[test]
+    fn indi_survives_bad_telemetry_props_and_battery() {
+        use crate::airframes::DEADCAT_7IN;
+        use crate::sim::conditions::{Battery, RotorVibration, TelemetryFault};
+        let calm = Conditions { command_delay: 3, ..Conditions::CALM };
+        let vib = RotorVibration { amp_dps: 3.0, second: 0.5, mode: (110.0, 5.0) };
+        let cases = [
+            ("calm", calm),
+            ("10 % lost", Conditions { telemetry: TelemetryFault { loss: 0.1, dead: None }, ..calm }),
+            ("M2 silent", Conditions { telemetry: TelemetryFault { loss: 0.0, dead: Some(1) }, ..calm }),
+            ("weak prop", Conditions { prop_scale: [1.0, 1.0, 0.75, 1.0], ..calm }),
+            ("low battery", Conditions { battery: Battery { open_circuit: 0.88, sag_at_full: 0.15 }, ..calm }),
+            ("vibration", Conditions { vibration: vib, ..calm }),
+            ("torque", Conditions { torque_step: (1.0, [0.12, 0.0, 0.0]), ..calm }),
+        ];
+        for (name, conditions) in cases {
+            let h = HarnessCfg { total_s: 3.0, conditions, ..HarnessCfg::firmware_rates(DEADCAT_7IN) };
+            let m = run_case(&h, &indi(Tuning::BASE), Degradation::none(), 1, None);
+            assert!(m.failed_at.is_none() && m.att_rms < 1.5 && m.chatter < 0.02, "{name}: {m:?}");
+        }
     }
 }

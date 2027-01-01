@@ -119,6 +119,49 @@ impl Biquad {
         }
     }
 
+    /// Notch at `f_hz` with quality factor `q`, unity gain elsewhere. The
+    /// centre must be below Nyquist; above the cutoff limit it is identity.
+    pub fn new_notch(f_hz: f32, q: f32, fs_hz: f32) -> Self {
+        let mut n = Self::identity();
+        n.set_notch(f_hz, q, fs_hz);
+        n
+    }
+
+    /// Retune as a notch, keeping the filter's history, so that a notch can
+    /// follow a rotor.
+    pub fn set_notch(&mut self, f_hz: f32, q: f32, fs_hz: f32) {
+        if f_hz <= 0.0 || f_hz > MAX_CUTOFF_FRACTION * fs_hz {
+            (self.b0, self.b1, self.b2, self.a1, self.a2) = (1.0, 0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        let w = 2.0 * PI * f_hz / fs_hz;
+        let alpha = libm::sinf(w) / (2.0 * q);
+        let inv = 1.0 / (1.0 + alpha);
+        let c = -2.0 * libm::cosf(w) * inv;
+        (self.b0, self.b1, self.b2) = (inv, c, inv);
+        (self.a1, self.a2) = (c, (1.0 - alpha) * inv);
+    }
+
+    /// Take another filter's coefficients and keep this one's history.
+    pub fn retune_like(&mut self, other: &Biquad) {
+        (self.b0, self.b1, self.b2) = (other.b0, other.b1, other.b2);
+        (self.a1, self.a2) = (other.a1, other.a2);
+    }
+
+    /// Resonant peak of the given gain at `f_hz`, unity gain elsewhere.
+    pub fn new_peak(f_hz: f32, q: f32, gain: f32, fs_hz: f32) -> Self {
+        let w = 2.0 * PI * f_hz / fs_hz;
+        let alpha = libm::sinf(w) / (2.0 * q);
+        let a = libm::sqrtf(gain);
+        let inv = 1.0 / (1.0 + alpha / a);
+        let c = -2.0 * libm::cosf(w) * inv;
+        Self {
+            b0: (1.0 + alpha * a) * inv, b1: c, b2: (1.0 - alpha * a) * inv,
+            a1: c, a2: (1.0 - alpha / a) * inv,
+            x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0,
+        }
+    }
+
     /// Identity biquad (passes input through unchanged). Useful for
     /// disabling filtering without conditionals.
     pub fn identity() -> Self {

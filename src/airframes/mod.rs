@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 use crate::airframe::Airframe;
+use crate::control::stack::Tuning;
 
 pub mod deadcat_7in;
 pub mod racer_5in;
@@ -31,6 +32,19 @@ pub fn find(name: &str) -> Option<Airframe> {
         (Some(a), None) => Some(*a),
         _ => None,
     }
+}
+
+/// Tunings fitted to an airframe, by name. "base" is always there.
+pub fn tuning(airframe: &Airframe, name: &str) -> Option<Tuning> {
+    let fitted: &[(&str, Tuning)] = match airframe.name {
+        "deadcat_7in" => deadcat_7in::TUNINGS,
+        _ => &[],
+    };
+    fitted
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, t)| *t)
+        .or((name == "base").then_some(Tuning::BASE))
 }
 
 #[cfg(test)]
@@ -64,9 +78,20 @@ mod tests {
     #[test]
     fn hover_throttle_balances_weight() {
         for a in ALL {
-            let lift = a.thrust_frac(a.hover_throttle()) * a.max_thrust;
+            let lift = a.thrust_frac(a.speed_curve.speed(a.hover_throttle())) * a.max_thrust;
             let weight = a.mass * crate::airframe::GRAVITY;
             assert!((lift / weight - 1.0).abs() < 1e-5, "{}: {lift} vs {weight}", a.name);
+        }
+    }
+
+    #[test]
+    fn speed_curve_inverts() {
+        for a in ALL {
+            for k in 1..=100 {
+                let d = k as f32 / 100.0;
+                let back = a.speed_curve.throttle(a.speed_curve.speed(d));
+                assert!((back - d).abs() < 1e-4, "{} at {d}: {back}", a.name);
+            }
         }
     }
 

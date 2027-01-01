@@ -41,6 +41,9 @@ pub struct Sources {
     pub max_thrust: Source,
     pub yaw_torque_coeff: Source,
     pub motor_tau: Source,
+    pub speed_curve: Source,
+    pub max_speed: Source,
+    pub rotor_inertia: Source,
     pub drag_k: Source,
     pub pole_pairs: Source,
 }
@@ -53,12 +56,15 @@ impl Sources {
         max_thrust: Source::Estimated,
         yaw_torque_coeff: Source::Estimated,
         motor_tau: Source::Estimated,
+        speed_curve: Source::Estimated,
+        max_speed: Source::Estimated,
+        rotor_inertia: Source::Estimated,
         drag_k: Source::Estimated,
         pole_pairs: Source::Estimated,
     };
 
     /// Every figure with its name, for reports.
-    pub fn entries(&self) -> [(&'static str, Source); 8] {
+    pub fn entries(&self) -> [(&'static str, Source); 11] {
         [
             ("mass", self.mass),
             ("inertia", self.inertia),
@@ -66,9 +72,49 @@ impl Sources {
             ("max_thrust", self.max_thrust),
             ("yaw_torque_coeff", self.yaw_torque_coeff),
             ("motor_tau", self.motor_tau),
+            ("speed_curve", self.speed_curve),
+            ("max_speed", self.max_speed),
+            ("rotor_inertia", self.rotor_inertia),
             ("drag_k", self.drag_k),
             ("pole_pairs", self.pole_pairs),
         ]
+    }
+}
+
+/// Steady-state rotor speed against throttle, both as fractions of full:
+/// `speed = linear·δ + root·√δ + offset`. The form Blaha et al. fit to ESC
+/// telemetry (arXiv 2406.11723, eq. 15). The coefficients sum to 1, so full
+/// throttle is full speed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpeedCurve {
+    pub linear: f32,
+    pub root: f32,
+    pub offset: f32,
+}
+
+impl SpeedCurve {
+    /// Speed equal to throttle.
+    pub const IDENTITY: SpeedCurve = SpeedCurve { linear: 1.0, root: 0.0, offset: 0.0 };
+
+    pub fn speed(&self, throttle: f32) -> f32 {
+        let d = throttle.clamp(0.0, 1.0);
+        if d == 0.0 {
+            return 0.0; // stopped, not `offset`
+        }
+        (self.linear * d + self.root * libm::sqrtf(d) + self.offset).clamp(0.0, 1.0)
+    }
+
+    /// Throttle that holds `speed`. Inverse of [`SpeedCurve::speed`].
+    pub fn throttle(&self, speed: f32) -> f32 {
+        let s = speed.clamp(0.0, 1.0);
+        if *self == Self::IDENTITY || s == 0.0 {
+            return s;
+        }
+        // Quadratic in √δ; the positive root.
+        let c = self.offset - s;
+        let disc = (self.root * self.root - 4.0 * self.linear * c).max(0.0);
+        let r = ((-self.root + libm::sqrtf(disc)) / (2.0 * self.linear)).max(0.0);
+        (r * r).min(1.0)
     }
 }
 
@@ -90,12 +136,24 @@ pub struct Airframe {
     pub max_thrust: f32,
     /// Motor reaction torque per unit thrust, m. Typically 0.01-0.02.
     pub yaw_torque_coeff: f32,
-    /// First-order lag on rotor speed, seconds, covering ESC response and
-    /// motor/prop inertia. One value for all motors and both directions.
-    pub motor_tau: f32,
+    /// First-order lag on rotor speed per motor, seconds, covering ESC
+    /// response and motor/prop inertia. Mean of spin-up and spin-down.
+    pub motor_tau: [f32; 4],
+    /// Spin-up time constant over spin-down time constant.
+    pub motor_tau_up_down: f32,
+    pub speed_curve: SpeedCurve,
+    /// Rotor speed at full throttle on a full battery, rad/s mechanical.
+    pub max_speed: f32,
+    /// Spinning inertia of one motor bell and prop, kg·m². Accelerating a
+    /// rotor turns the frame the other way, which dominates fast yaw
+    /// response. 0 leaves the effect out.
+    pub rotor_inertia: f32,
     /// Quadratic drag, kg/m: accel = -(drag_k/mass)·|v_rel|·v_rel. Lumps
     /// 0.5·rho·Cd·A into one isotropic number.
     pub drag_k: f32,
+    /// Linear rotor drag per body axis, 1/s: accel = -drag_lin·v_body. The
+    /// dominant term at low speed (Faessler et al. 2018). 0 until fitted.
+    pub drag_lin: [f32; 3],
     /// Motor pole pairs: electrical over mechanical speed.
     pub pole_pairs: u8,
     pub sources: Sources,
@@ -115,10 +173,21 @@ impl Airframe {
         FrameGeometry { motor_xy: self.motor_xy, spin_ccw: self.spin_ccw }
     }
 
-    /// Mix matrix for this geometry. Exactly `mixer::QUAD_X` on a symmetric
+    /// Mix matrix for this airframe. Exactly `mixer::QUAD_X` on a symmetric
     /// props-in X.
+    ///
+    /// `FrameGeometry::mixer` balances the collective in rotor speed. The
+    /// mixer's output is throttle, so its thrust column is mapped through
+    /// the speed curve, exactly at hover and approximately elsewhere.
     pub fn mixer(&self) -> Mixer<4> {
-        self.geometry().mixer()
+        let mut m = self.geometry().mixer();
+        if self.speed_curve != SpeedCurve::IDENTITY {
+            let hover = self.hover_speed();
+            for row in m.mix.iter_mut() {
+                row[0] = self.speed_curve.throttle(hover * row[0]) / self.hover_throttle();
+            }
+        }
+        m
     }
 
     /// Thrust as a fraction of a motor's maximum, for a normalised rotor
@@ -128,14 +197,47 @@ impl Airframe {
         s * s
     }
 
-    /// Normalised rotor speed, i.e. the throttle command, that holds hover.
-    ///
-    /// The square root of weight over maximum thrust, because thrust goes
-    /// as speed squared. Clamped: a plant that cannot lift itself would
-    /// otherwise return a speed above 1.0.
-    pub fn hover_throttle(&self) -> f32 {
+    /// Normalised rotor speed that holds hover: the square root of weight
+    /// over maximum thrust, because thrust goes as speed squared. Clamped:
+    /// a plant that cannot lift itself would otherwise exceed 1.0.
+    pub fn hover_speed(&self) -> f32 {
         let frac = (self.mass * GRAVITY / self.max_thrust).clamp(0.0, 1.0);
         libm::sqrtf(frac)
+    }
+
+    /// Throttle command that holds hover.
+    pub fn hover_throttle(&self) -> f32 {
+        self.speed_curve.throttle(self.hover_speed())
+    }
+
+    /// Spin-up and spin-down time constants of one motor, seconds.
+    pub fn motor_tau_directions(&self, motor: usize) -> (f32, f32) {
+        let r = self.motor_tau_up_down;
+        let down = self.motor_tau[motor] * 2.0 / (1.0 + r);
+        (down * r, down)
+    }
+
+    pub fn mean_motor_tau(&self) -> f32 {
+        self.motor_tau.iter().sum::<f32>() / 4.0
+    }
+
+    /// Torque on the frame per unit of normalised thrust (speed squared)
+    /// from one motor, N·m: [roll, pitch, yaw].
+    pub fn motor_torque(&self, motor: usize) -> [f32; 3] {
+        let t = self.max_thrust / 4.0;
+        let [x, y] = self.motor_xy[motor];
+        [-y * t, x * t, self.spin_sign(motor) * self.yaw_torque_coeff * t]
+    }
+
+    /// +1 for a CCW rotor, whose reaction on the frame is towards +yaw.
+    pub fn spin_sign(&self, motor: usize) -> f32 {
+        if self.spin_ccw[motor] { 1.0 } else { -1.0 }
+    }
+
+    /// Normalised rotor speed from an eRPM commutation period.
+    pub fn speed_from_erpm_period_us(&self, period_us: f32) -> f32 {
+        let electrical = 2.0e6 * core::f32::consts::PI / period_us;
+        electrical / self.pole_pairs as f32 / self.max_speed
     }
 
     pub fn thrust_to_weight(&self) -> f32 {
@@ -152,8 +254,21 @@ impl Airframe {
         if !self.inertia.iter().all(|&i| positive(i)) {
             return Err("inertia must be positive");
         }
-        if !positive(self.motor_tau) {
+        if !self.motor_tau.iter().all(|&v| positive(v)) || !positive(self.motor_tau_up_down) {
             return Err("motor_tau must be positive");
+        }
+        if !positive(self.max_speed) {
+            return Err("max_speed must be positive");
+        }
+        let c = &self.speed_curve;
+        if !positive(c.linear)
+            || c.root < 0.0
+            || libm::fabsf(c.linear + c.root + c.offset - 1.0) > 1e-3
+        {
+            return Err("speed_curve must rise and its coefficients sum to 1");
+        }
+        if !(self.rotor_inertia.is_finite() && self.rotor_inertia >= 0.0) {
+            return Err("rotor_inertia must not be negative");
         }
         if !positive(self.yaw_torque_coeff) {
             return Err("yaw_torque_coeff must be positive");
