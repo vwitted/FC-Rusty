@@ -358,6 +358,10 @@ static YAW_COG: Signal<CriticalSectionRawMutex, f32> = Signal::new();
 /// is R(q)·f_body + g, and subtracting THAT cancels to exactly the
 /// predicted gravity, silently disabling the update. See gps_accel.rs.
 static GPS_ACCEL_NED: Signal<CriticalSectionRawMutex, [f32; 2]> = Signal::new();
+/// Each accepted GPS velocity fix for gps_accel::MatchedForce: [vn, ve], m/s,
+/// and the receiver's time of it, ms, wrapping. A time and not an interval, so
+/// that a fix overwritten before it is read costs nothing but itself.
+static GPS_VEL_FIX: Signal<CriticalSectionRawMutex, ([f32; 2], u32)> = Signal::new();
 /// Whether GPS_ACCEL_NED is currently backed by fresh fixes:
 /// pos_kf_task -> control loop.
 ///
@@ -2040,6 +2044,8 @@ async fn mekf_task() {
     let mut sf_run: u32 = 0;
     // Delay-matched GPS compensation (gps_accel::DelayedCompensation).
     let mut gps_comp = gps_accel::DelayedCompensation::new();
+    let mut matched = gps_accel::MatchedForce::new(gps_accel::MATCHED_TAU_S);
+    let mut vel_fix_ms: Option<u32> = None;
     let mut anchor_pending = false;
     let mut last_cal_log = Instant::now();
     let mut last_mag_log = Instant::now();
@@ -2174,7 +2180,24 @@ async fn mekf_task() {
             KF_ACCEL_CLIPPED.store(window_invalid, core::sync::atomic::Ordering::Relaxed);
             // σ grows with body rate (MekfParams::accel_r_rate_gain).
             let sigma_a = mekf.accel_sigma(gyro_rad);
-            if !window_invalid && mekf.update_accel_sigma(accel_corrected, sigma_a) {
+            // With fresh GPS the accelerometer is compared with the GPS
+            // acceleration of the same stretch of time, which holds in turns
+            // (gps_accel::MatchedForce). Without, the compensated reading is
+            // taken for gravity, as above.
+            matched.push(mean_g.map(|a| a * G_MPS2), mekf.quaternion(), window_invalid);
+            if let Some((v, at)) = GPS_VEL_FIX.try_take() {
+                let dt_fix = vel_fix_ms.map_or(0.0, |p: u32| at.wrapping_sub(p) as f32 * 1e-3);
+                vel_fix_ms = Some(at);
+                matched.on_fix(v, dt_fix, latency_ms as f32 * 1e-3);
+            }
+            let applied = !window_invalid
+                && match matched.pair(mekf.quaternion()) {
+                    Some((world, body)) => {
+                        mekf.update_vector(world, body, gps_accel::MATCHED_SIGMA)
+                    }
+                    None => mekf.update_accel_sigma(accel_corrected, sigma_a),
+                };
+            if applied {
                 updates_applied = updates_applied.wrapping_add(1);
             } else {
                 updates_rejected = updates_rejected.wrapping_add(1);
@@ -2197,6 +2220,7 @@ async fn mekf_task() {
                     sigma,
                 );
             }
+            matched.corrected(mekf.quaternion());
         }
 
         // Magnetometer handling: try_take is non-blocking and runs on
@@ -2356,7 +2380,7 @@ async fn mekf_task() {
             let missed = seq.wrapping_sub(report_seq).saturating_sub(sample_count);
             report_seq = seq;
             defmt::info!(
-                "MEKF {} samples/s (missed {}), accel_upd={}/{}rej, accel_clip={}/{} windows, mag_upd={}/{}rej, euler=[{=f32},{=f32},{=f32}]deg, |bias|={=f32}dps",
+                "MEKF {} samples/s (missed {}), accel_upd={}/{}rej, accel_clip={}/{} windows, mag_upd={}/{}rej, euler=[{=f32},{=f32},{=f32}]deg, |bias|={=f32}dps, gps_lag={}ms learned={}",
                 sample_count,
                 missed,
                 updates_applied,
@@ -2369,6 +2393,8 @@ async fn mekf_task() {
                 euler_rad[1] * RAD2DEG,
                 euler_rad[2] * RAD2DEG,
                 b_dps_mag,
+                (matched.latency().0 * 1000.0) as u32,
+                matched.latency().1,
             );
             sample_count = 0;
             updates_applied = 0;
@@ -2545,6 +2571,7 @@ async fn pos_kf_task(stored_latency: Option<(u16, persist::record::GpsSignature)
     let mut last_fused_epoch: Option<u32> = None;
     let mut gps_accel = gps_accel::GpsAccelEstimator::default();
     let mut last_vel_fix_at = Instant::now();
+    let mut vel_clock_ms: u32 = 0;
     // Whether GPS is current, for mode selection (control::modes). Fed by
     // every good-quality fix, deduplicated or not: a stationary receiver
     // can repeat a position, and that is still a live fix.
@@ -2784,6 +2811,8 @@ async fn pos_kf_task(stored_latency: Option<(u16, persist::record::GpsSignature)
                     _ => dt_arrival,
                 };
                 gps_accel.update(vn, ve, dt_vel);
+                vel_clock_ms = vel_clock_ms.wrapping_add((dt_vel.clamp(0.0, 60.0) * 1000.0 + 0.5) as u32);
+                GPS_VEL_FIX.signal(([vn, ve], vel_clock_ms));
                 last_vel_fix_at = now_vel;
                 if let Some(e) = gps.epoch_ms {
                     latency.on_velocity(e);

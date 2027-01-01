@@ -172,11 +172,28 @@ speed gives the error of that figure. Distance from the target, RMS, m:
 
 - Fast paths get up to 14 % worse with the estimators and several times
   better on true state. The push is rotated by the attitude estimate, so its
-  error enters here too. Plan Task 15a is next.
+  error enters here too. See below.
 - `gps_dropout_10s`, 384 seeds: tilt errors over 20 degrees in 16 runs with
   the PD, 10 with the observer off, 16 with it on; over 30 in 0, 1 and 1. No
   aircraft lost. The observer does not change that tail.
 - 30 % more mass all at once: within 0.3 m of height after 2 s, true state.
+
+## Estimator in sustained turns
+
+Cause and fix in `sim/ITERATIONS.md`, iteration 28. The magnetometer was
+correcting tilt, and the accelerometer, less the GPS acceleration, was
+compared with gravity and not with the whole force. `path_compare`, same
+aircraft and controllers, before and after:
+
+| | tilt error RMS, deg | path error RMS, m |
+|---|---|---|
+| Circle 10 m, 8 m/s | 7.05 -> 1.37 | 4.08 -> 0.81 |
+| Circle 10 m, 6 m/s | 2.48 -> 0.87 | 1.70 -> 0.62 |
+| Figure 8 at 9 m/s | 1.20 -> 0.93 | 0.85 -> 0.83 |
+| Hold, calm | 0.46 -> 0.39 | 0.89 -> 0.75 |
+| Hold, 15 m/s wind | 0.57 -> 0.90 | 0.97 -> 0.88 |
+
+The magnetometer figures in the sim are placeholders, not measurements.
 
 ## Limits
 

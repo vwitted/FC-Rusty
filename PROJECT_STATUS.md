@@ -290,6 +290,15 @@ d`).
     sample per second. Near zero is expected; if not, balance props or soften
     the mount.
 
+11. **Attitude estimator in turns (2027-01-01). Host-tested; not
+    bench-tested or flown. Exception to the sim-eval rule not yet
+    decided.** The magnetometer corrects heading only
+    (`MekfParams::mag_heading_only`). With fresh GPS the accelerometer is
+    matched against GPS acceleration over the same interval
+    (`gps_accel::MatchedForce`), which also learns the receiver's latency.
+    Details: `sim/ITERATIONS.md`, iteration 28. The `MEKF` line reports the
+    latency (`gps_lag`).
+
 ## ****Alpha Complete 03-05-2026****
 
 ### post-Alpha tweaks

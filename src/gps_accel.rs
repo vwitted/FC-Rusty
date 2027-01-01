@@ -227,6 +227,213 @@ impl Default for GpsAccelEstimator {
     }
 }
 
+/// Specific force and GPS acceleration over the same stretch of time.
+///
+/// A velocity change between two fixes is the integral of acceleration over
+/// that interval. Averaging the accelerometer over the same interval, and
+/// smoothing both alike, leaves no lag between them to correct for, however
+/// heavily they are smoothed.
+///
+/// The accelerometer is averaged in a frame carried along by the gyro alone.
+/// The filter's own corrections do not enter it, so an old sample is not
+/// wrong for having been taken at an attitude since corrected.
+///
+/// The pair is a vector seen from both sides: measured in the body, and
+/// known in the world as a - g. In a turn that vector is not vertical, so
+/// the comparison also holds heading.
+///
+/// The receiver's latency decides which stretch is the same one. It starts
+/// from the caller's figure and is then learned here: with the wrong latency
+/// the two differ by the latency error times the jerk, so speeding up and
+/// slowing down in any direction show it. `gps_latency` needs climbs.
+#[derive(Debug, Clone, Copy)]
+pub struct MatchedForce {
+    /// Running sum of the rotated specific force, m/s², per window, newest
+    /// at `head - 1`, and the count of windows marked invalid.
+    sum: [([f32; 3], u32); COMP_HISTORY],
+    head: usize,
+    len: usize,
+    /// Body to gyro frame.
+    q: nalgebra::UnitQuaternion<f32>,
+    /// The filter's attitude at the end of the last window.
+    q_filter: nalgebra::UnitQuaternion<f32>,
+    last_vel: Option<[f32; 2]>,
+    force: [f32; 3],
+    accel: [f32; 2],
+    /// Seconds since the pair was last renewed; `None` before the first.
+    age_s: Option<f32>,
+    tau_s: f32,
+    /// Latency in use, s.
+    latency_s: f32,
+    /// Jerk squared seen so far, with forgetting: what the latency rests on.
+    evidence: f32,
+    /// Horizontal force over the previous interval, world, m/s².
+    last_force: Option<[f32; 2]>,
+}
+
+/// Jerk squared, (m/s³)², that must accumulate before the learned latency
+/// outweighs the caller's figure: about 2 s of brisk
+/// manoeuvring.
+const LATENCY_EVIDENCE: f32 = 400.0;
+/// Share of the evidence kept per fix: a memory of about 100 s at 10 Hz.
+const LATENCY_KEEP: f32 = 0.999;
+/// Least jerk worth learning from, m/s³. Below it the receiver's noise
+/// decides.
+const LATENCY_MIN_JERK: f32 = 2.0;
+/// Least horizontal acceleration that has a direction to speak of, m/s².
+const LATENCY_MIN_ACCEL: f32 = 1.0;
+const LATENCY_MAX_S: f32 = 0.5;
+
+/// Smoothing, s, and measurement σ (unit vector) for the MEKF update, from a
+/// scan in sim-eval (sim/ITERATIONS.md, iteration 28). No growth with body
+/// rate: that was there for the lag this removes.
+pub const MATCHED_TAU_S: f32 = 0.35;
+pub const MATCHED_SIGMA: f32 = 0.2;
+
+/// Length of one window, s: attitude_mekf::ACCEL_DECIMATION at 8 kHz.
+const WINDOW_S: f32 = 0.01;
+
+impl MatchedForce {
+    pub fn new(tau_s: f32) -> Self {
+        Self {
+            sum: [([0.0; 3], 0); COMP_HISTORY],
+            head: 0,
+            len: 0,
+            q: nalgebra::UnitQuaternion::identity(),
+            q_filter: nalgebra::UnitQuaternion::identity(),
+            last_vel: None,
+            force: [0.0; 3],
+            accel: [0.0; 2],
+            age_s: None,
+            tau_s,
+            latency_s: 0.0,
+            evidence: 0.0,
+            last_force: None,
+        }
+    }
+
+    fn unit(q: [f32; 4]) -> nalgebra::UnitQuaternion<f32> {
+        nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(q[0], q[1], q[2], q[3]))
+    }
+
+    /// Record a window: its mean specific force, m/s², and the filter's
+    /// attitude before this window's corrections.
+    pub fn push(&mut self, accel: [f32; 3], q: [f32; 4], invalid: bool) {
+        let q = Self::unit(q);
+        self.q *= self.q_filter.inverse() * q;
+        self.q.renormalize_fast();
+        self.q_filter = q;
+        let (last, bad) = if self.len == 0 {
+            ([0.0; 3], 0)
+        } else {
+            self.sum[(self.head + COMP_HISTORY - 1) % COMP_HISTORY]
+        };
+        let f = self.q * nalgebra::Vector3::from(accel);
+        self.sum[self.head] =
+            ([last[0] + f.x, last[1] + f.y, last[2] + f.z], bad.wrapping_add(invalid as u32));
+        self.head = (self.head + 1) % COMP_HISTORY;
+        self.len = (self.len + 1).min(COMP_HISTORY);
+        if self.head == 0 {
+            // Once per history, take the sums back towards zero: they grow
+            // without bound, and with them their rounding.
+            let base = self.sum[0].0;
+            for s in &mut self.sum {
+                for i in 0..3 {
+                    s.0[i] -= base[i];
+                }
+            }
+        }
+        if let Some(a) = self.age_s.as_mut() {
+            *a += WINDOW_S;
+        }
+    }
+
+    /// The filter's attitude after this window's corrections.
+    pub fn corrected(&mut self, q: [f32; 4]) {
+        self.q_filter = Self::unit(q);
+    }
+
+    /// Latency in use, s, and whether it was learned here.
+    pub fn latency(&self) -> (f32, bool) {
+        (self.latency_s, self.evidence > LATENCY_EVIDENCE)
+    }
+
+    /// A velocity fix, NED, `dt_s` after the last. `latency_s`: how long ago
+    /// it was true, as far as the caller knows.
+    pub fn on_fix(&mut self, v: [f32; 2], dt_s: f32, latency_s: f32) {
+        if self.evidence == 0.0 {
+            self.latency_s = latency_s.clamp(0.0, LATENCY_MAX_S);
+        }
+        let before = self.last_force.take();
+        let Some(prev) = self.last_vel.replace(v) else { return };
+        let windows = |s: f32| libm::roundf(s.max(0.0) / WINDOW_S) as usize;
+        let (n, skip) = (windows(dt_s), windows(self.latency_s));
+        if n == 0 || dt_s > STALE_AFTER_S || skip + n >= self.len {
+            return;
+        }
+        let at = |back: usize| self.sum[(self.head + 2 * COMP_HISTORY - 1 - back) % COMP_HISTORY];
+        let ((new, bad_new), (old, bad_old)) = (at(skip), at(skip + n));
+        if bad_new != bad_old {
+            return;
+        }
+        let accel = [(v[0] - prev[0]) / dt_s, (v[1] - prev[1]) / dt_s];
+        if accel.iter().any(|a| !(libm::fabsf(*a) <= MAX_PLAUSIBLE_ACCEL_MS2)) {
+            return;
+        }
+        let mean = |i: usize| (new[i] - old[i]) / n as f32;
+        let level = self.q_filter
+            * (self.q.inverse() * nalgebra::Vector3::new(mean(0), mean(1), mean(2)));
+        let level = [level.x, level.y];
+        self.last_force = Some(level);
+        if let Some(b) = before {
+            // Along the acceleration only. Across it, a wrong heading gives
+            // the same difference as a wrong latency, and in a steady
+            // circle, where all the jerk is across, nothing tells them
+            // apart.
+            let size = libm::hypotf(level[0], level[1]);
+            let (dn, de) = (level[0] / size, level[1] / size);
+            let jerk = ((level[0] - b[0]) * dn + (level[1] - b[1]) * de) / dt_s;
+            let gap = (level[0] - accel[0]) * dn + (level[1] - accel[1]) * de;
+            if size > LATENCY_MIN_ACCEL && libm::fabsf(jerk) > LATENCY_MIN_JERK {
+                self.evidence = self.evidence * LATENCY_KEEP + jerk * jerk;
+                self.latency_s = (self.latency_s + gap * jerk / (self.evidence + LATENCY_EVIDENCE))
+                    .clamp(0.0, LATENCY_MAX_S);
+            }
+        }
+
+        // The first pair, or the first after a gap, stands alone.
+        let fresh = self.age_s.is_some_and(|a| a <= STALE_AFTER_S);
+        let blend = if fresh { (dt_s / self.tau_s).min(1.0) } else { 1.0 };
+        for i in 0..3 {
+            self.force[i] += (mean(i) - self.force[i]) * blend;
+        }
+        for i in 0..2 {
+            self.accel[i] += (accel[i] - self.accel[i]) * blend;
+        }
+        self.age_s = Some(0.0);
+    }
+
+    /// The pair now: the direction in the world, NED, and the same direction
+    /// in the body, not normalised. `None` when GPS is stale or the
+    /// aircraft is near free fall, where the direction means nothing.
+    ///
+    /// GPS vertical velocity is too noisy to use, so the vertical part is
+    /// taken from the accelerometer, whose tilt error enters it only in the
+    /// second order. `q` is the filter's attitude.
+    pub fn pair(&self, q: [f32; 4]) -> Option<([f32; 3], [f32; 3])> {
+        if !self.age_s.is_some_and(|a| a <= STALE_AFTER_S) {
+            return None;
+        }
+        let body = self.q.inverse() * nalgebra::Vector3::from(self.force);
+        let up = (Self::unit(q) * body).z;
+        if up > -0.5 * crate::attitude_mekf::G_MPS2 {
+            return None;
+        }
+        // Negated, as gravity: [0, 0, +g] when level and still.
+        Some(([-self.accel[0], -self.accel[1], -up], [-body.x, -body.y, -body.z]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,5 +703,109 @@ mod tests {
             e.update(v, 0.0, DT);
         }
         assert!((e.accel_ned()[0] - want).abs() < 0.2, "got {}", e.accel_ned()[0]);
+    }
+
+    /// A flight on a prescribed horizontal acceleration, with an attitude
+    /// that leans as thrust requires and a filter that holds it with an
+    /// error. Returns the last pair and the object.
+    fn matched(
+        accel: impl Fn(f32) -> [f32; 2],
+        error: nalgebra::UnitQuaternion<f32>,
+        latency_s: f32,
+        told_s: f32,
+        total_s: f32,
+    ) -> (MatchedForce, Option<([f32; 3], [f32; 3])>, [f32; 4]) {
+        use nalgebra::{UnitQuaternion, Vector3};
+        let g = crate::attitude_mekf::G_MPS2;
+        let mut m = MatchedForce::new(MATCHED_TAU_S);
+        let mut v = vec![[0.0f32; 2]];
+        let mut q = [1.0, 0.0, 0.0, 0.0];
+        for k in 0..(total_s / 0.01) as usize {
+            let a = accel(k as f32 * 0.01);
+            let f = Vector3::new(a[0], a[1], -g);
+            let truth = UnitQuaternion::rotation_between(&-Vector3::z(), &f).unwrap();
+            let body = truth.inverse() * f;
+            let est = error * truth;
+            q = [est.w, est.i, est.j, est.k];
+            m.push([body.x, body.y, body.z], q, false);
+            m.corrected(q);
+            let p = *v.last().unwrap();
+            v.push([p[0] + a[0] * 0.01, p[1] + a[1] * 0.01]);
+            let lag = (latency_s / 0.01).round() as usize;
+            if k % 10 == 9 && k > lag {
+                m.on_fix(v[v.len() - 1 - lag], 0.1, told_s);
+            }
+        }
+        (m, m.pair(q), q)
+    }
+
+    fn circle(t: f32) -> [f32; 2] {
+        let (s, c) = libm::sincosf(0.8 * t);
+        [-6.4 * c, -6.4 * s]
+    }
+
+    /// The fault this replaces: in a steady turn the two must agree, with
+    /// no error for the filter to chase.
+    #[test]
+    fn matched_force_agrees_in_a_steady_turn() {
+        use nalgebra::{UnitQuaternion, Vector3};
+        let (_, pair, q) = matched(circle, UnitQuaternion::identity(), 0.0, 0.0, 12.0);
+        let (world, body) = pair.unwrap();
+        let apart = (MatchedForce::unit(q) * Vector3::from(body)).angle(&Vector3::from(world));
+        assert!(apart.to_degrees() < 0.5, "{} deg", apart.to_degrees());
+        // And it is the turn that is compared, not gravity.
+        assert!(Vector3::from(world).angle(&Vector3::z()).to_degrees() > 25.0, "{world:?}");
+    }
+
+    /// A filter in error, in tilt or in heading, sees exactly that error.
+    #[test]
+    fn matched_force_shows_tilt_and_heading_errors() {
+        use nalgebra::{UnitQuaternion, Vector3};
+        for axis in [Vector3::x_axis(), Vector3::z_axis()] {
+            let error = UnitQuaternion::from_axis_angle(&axis, 0.1);
+            let (_, pair, q) = matched(circle, error, 0.0, 0.0, 12.0);
+            let (world, body) = pair.unwrap();
+            let seen = MatchedForce::unit(q) * Vector3::from(body);
+            let want = error * Vector3::from(world);
+            assert!(seen.angle(&want).to_degrees() < 0.6, "{axis:?}: {seen:?} {want:?}");
+            assert!(seen.angle(&Vector3::from(world)).to_degrees() > 2.0, "{axis:?}");
+        }
+    }
+
+    #[test]
+    fn matched_force_learns_the_latency_from_changes_of_speed() {
+        let dash = |t: f32| [5.0 * libm::sinf(1.2 * t), 0.0];
+        for (truth, told) in [(0.2, 0.0), (0.05, 0.3)] {
+            let (m, ..) = matched(dash, nalgebra::UnitQuaternion::identity(), truth, told, 60.0);
+            let (s, learned) = m.latency();
+            assert!(learned && (s - truth).abs() < 0.03, "true {truth}, told {told}: {s} {learned}");
+        }
+    }
+
+    /// In a steady circle a wrong heading looks like a latency. It must not
+    /// be learned as one.
+    #[test]
+    fn matched_force_does_not_take_a_heading_error_for_latency() {
+        let error = nalgebra::UnitQuaternion::from_axis_angle(&nalgebra::Vector3::z_axis(), 0.3);
+        let (m, ..) = matched(circle, error, 0.1, 0.1, 60.0);
+        assert!((m.latency().0 - 0.1).abs() < 0.03, "{:?}", m.latency());
+    }
+
+    #[test]
+    fn matched_force_is_withdrawn_when_gps_stops_or_samples_are_bad() {
+        let (mut m, pair, q) = matched(circle, nalgebra::UnitQuaternion::identity(), 0.0, 0.0, 5.0);
+        assert!(pair.is_some());
+        for _ in 0..120 {
+            m.push([0.0, 0.0, -9.8], q, false);
+        }
+        assert!(m.pair(q).is_none(), "stale");
+        // Velocity returns, but the accelerometer was clipping meanwhile.
+        for k in 0..40 {
+            m.push([0.0, 0.0, -9.8], q, true);
+            if k % 10 == 9 {
+                m.on_fix([0.0; 2], 0.1, 0.0);
+            }
+        }
+        assert!(m.pair(q).is_none(), "clipped");
     }
 }

@@ -33,7 +33,8 @@
 //   dead-band suppresses update-chatter during hover.
 //
 // Update (mag heading reference): runs at the magnetometer rate (100 Hz
-// for the LIS2MDL). Same shape as the accel update:
+// for the LIS2MDL). By default heading only (update_mag_heading). With
+// `mag_heading_only` off, the same shape as the accel update:
 //   h(q) = R(q)ᵀ · m_ref_nav   (unit reference field rotated into body)
 //   H    = [ [h]×, 0 ]          (body-frame error convention)
 //   z    = m_body / ‖m_body‖
@@ -224,6 +225,11 @@ pub struct MekfParams {
     /// gain 3 cuts nominal tilt RMS 2.45 -> 1.35 deg and altitude_steps
     /// 6.2 -> 2.0; 4 and 5 over-trust the gyro in the GPS dropout.
     pub accel_r_rate_gain: f32,
+    /// Let the magnetometer correct heading and nothing else. Iron and motor
+    /// current bend the measured field by a few degrees, and the update would
+    /// otherwise take that for tilt: in a turn `accel_r_rate_gain` leaves the
+    /// accelerometer with a tenth of the magnetometer's weight.
+    pub mag_heading_only: bool,
 }
 
 impl Default for MekfParams {
@@ -243,6 +249,7 @@ impl Default for MekfParams {
             init_sigma_att: [0.035, 0.035, FRAC_PI_2],
             init_sigma_bias: 0.02, // ~1.1 °/s
             accel_r_rate_gain: 3.0,
+            mag_heading_only: true,
         }
     }
 }
@@ -586,6 +593,9 @@ impl AttitudeMekf {
         if y.norm() > self.params.mag_gate {
             return false;
         }
+        if self.params.mag_heading_only {
+            return self.update_mag_heading(&z);
+        }
 
         // H = [ [h]×, 0 ]  (body-frame error convention — same shape as
         // the accel update; only the reference vector changes).
@@ -634,6 +644,56 @@ impl AttitudeMekf {
         let pt = self.p.transpose();
         self.p = (self.p + pt) * 0.5;
 
+        true
+    }
+
+    /// Heading part of the mag update. `z`: measured unit field, body.
+    ///
+    /// The field is levelled with the estimate, and the angle between its
+    /// horizontal part and the reference's is a rotation about world down.
+    /// The gain is confined to that axis: the optimal gain would also move
+    /// tilt, through the covariance between the two. The covariance update is
+    /// therefore the Joseph form, which holds for any gain.
+    fn update_mag_heading(&mut self, z: &Vector3<f32>) -> bool {
+        let m = r_bn_mul(&self.q, z);
+        let r = self.mag_ref;
+        let level = libm::sqrtf(r[0] * r[0] + r[1] * r[1]);
+        if level < 0.05 || libm::hypotf(m[0], m[1]) < 0.05 {
+            return false; // field nearly vertical: it holds no heading
+        }
+        let y = libm::atan2f(r[1] * m[0] - r[0] * m[1], r[0] * m[0] + r[1] * m[1]);
+
+        // H = [hᵀ | 0], h = world down in the body.
+        let h = r_bn_row_z(&self.q);
+        let p_tt = self.p.fixed_view::<3, 3>(0, 0).into_owned();
+        let p_bt = self.p.fixed_view::<3, 3>(3, 0).into_owned();
+        let sigma = self.params.sigma_m / level;
+        let var = sigma * sigma;
+        let s = h.dot(&(p_tt * h)) + var;
+        if !(s > 0.0) {
+            return false;
+        }
+        let k_top = h * (h.dot(&(p_tt * h)) / s);
+        let k_bot = h * (h.dot(&(p_bt * h)) / s);
+        let (d_theta, d_bias) = (k_top * y, k_bot * y);
+        let dq = [1.0, d_theta[0] * 0.5, d_theta[1] * 0.5, d_theta[2] * 0.5];
+        self.q = quat_mul(self.q, dq);
+        quat_normalize(&mut self.q);
+        self.bias += d_bias;
+
+        let mut i_kh = SMatrix::<f32, 6, 6>::identity();
+        let mut k = SMatrix::<f32, 6, 1>::zeros();
+        for i in 0..3 {
+            for j in 0..3 {
+                i_kh[(i, j)] -= k_top[i] * h[j];
+                i_kh[(3 + i, j)] -= k_bot[i] * h[j];
+            }
+            k[i] = k_top[i];
+            k[3 + i] = k_bot[i];
+        }
+        self.p = i_kh * self.p * i_kh.transpose() + k * k.transpose() * var;
+        let pt = self.p.transpose();
+        self.p = (self.p + pt) * 0.5;
         true
     }
 
@@ -1184,5 +1244,39 @@ mod tests {
         let v = Vector3::new(1.0, 2.0, 3.0);
         let rt = r_nb_mul(&q, &r_bn_mul(&q, &v));
         assert!((rt - v).norm() < 1e-5);
+    }
+
+    /// A bent magnetic field must turn the heading and leave tilt alone.
+    #[test]
+    fn mag_errors_reach_heading_only() {
+        for only in [true, false] {
+            let mut f = AttitudeMekf::new(MekfParams { mag_heading_only: only, ..MekfParams::default() });
+            f.q = euler_to_quat(0.4, -0.2, 0.5);
+            let reference = Vector3::new(0.42, 0.0, 0.9);
+            f.set_mag_reference([reference[0], reference[1], reference[2]]);
+            let clean = r_nb_mul(&f.q, &(reference / reference.norm()));
+            let down = r_bn_row_z(&f.q);
+            for _ in 0..400 {
+                f.predict([0.0; 3], 0.01);
+                f.update_mag([clean[0] + 0.03, clean[1] - 0.04, clean[2] + 0.05]);
+            }
+            let moved = libm::acosf(r_bn_row_z(&f.q).dot(&down).clamp(-1.0, 1.0)).to_degrees();
+            assert!(if only { moved < 0.1 } else { moved > 0.5 }, "only {only}: tilt moved {moved} deg");
+        }
+    }
+
+    #[test]
+    fn mag_heading_update_finds_the_heading_when_banked() {
+        let truth = euler_to_quat(0.5, 0.3, 1.0);
+        let reference = Vector3::new(0.42, 0.1, 0.9);
+        let m = r_nb_mul(&truth, &(reference / reference.norm()));
+        let mut f = AttitudeMekf::new(MekfParams::default());
+        f.q = euler_to_quat(0.5, 0.3, 0.7);
+        f.set_mag_reference([reference[0], reference[1], reference[2]]);
+        for _ in 0..300 {
+            assert!(f.update_mag([m[0], m[1], m[2]]));
+        }
+        let e = f.euler();
+        assert!((e[2] - 1.0).abs() < 0.02 && (e[0] - 0.5).abs() < 0.01 && (e[1] - 0.3).abs() < 0.01, "{e:?}");
     }
 }

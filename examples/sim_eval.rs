@@ -158,6 +158,10 @@ fn apply_param(p: &mut EstParams, k: &str, v: &Val) -> bool {
     match k {
         "mekf.sigma_g" => p.mekf.sigma_g = x(),
         "mekf.sigma_bw" => p.mekf.sigma_bw = x(),
+        "mekf.mag_heading_only" => p.mekf.mag_heading_only = x() != 0.0,
+        "matched.tau_s" => p.matched_tau_s = x(),
+        "matched.sigma" => p.matched_sigma = x(),
+        "matched.rate_gain" => p.matched_rate_gain = x(),
         "mekf.sigma_a" => p.mekf.sigma_a = x(),
         "mekf.accel_gate" => p.mekf.accel_gate = x(),
         "mekf.init_sigma_bias" => p.mekf.init_sigma_bias = x(),

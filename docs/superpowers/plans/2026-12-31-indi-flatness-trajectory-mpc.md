@@ -288,7 +288,8 @@ Recursive least squares on filtered increments, following Blaha et al. equations
 
 ### Task 15a: Estimator in sustained turns
 
-Agreed 2027-01-01, to follow Task 14. In a 10 m circle at 8 m/s the tilt estimate is 6.6° off and the path error is 3.6 m, against 0.3 m on true state (`path_compare`). Find the cause before choosing a fix.
+- [x] Cause found and fixed 2027-01-01: `sim/ITERATIONS.md`, iteration 28. 8 m/s circle: tilt error 7.0° to 1.4°, path error 4.1 m to 0.8 m.
+- [ ] Decide the exception to the sim-eval rule, then update `sim/latest.json` and `sim/baseline.json`.
 
 ---
 

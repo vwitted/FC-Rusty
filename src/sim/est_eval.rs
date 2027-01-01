@@ -164,6 +164,12 @@ pub struct EstParams {
     /// taken from `comp_delay_source`. D = 0 is the firmware today.
     pub comp_delay_d0_windows: u32,
     pub comp_delay_source: DelaySource,
+    /// Use gps_accel::MatchedForce, at this smoothing, s, while GPS is
+    /// fresh, in place of the delayed compensation. 0 = off.
+    pub matched_tau_s: f32,
+    /// Accel-update σ and rate gain with it.
+    pub matched_sigma: f32,
+    pub matched_rate_gain: f32,
     /// Stored latency (the last flight's, from flash) used by
     /// gps_latency::LatencyTracker until its estimate is confident, s.
     /// Negative = none stored (first flight).
@@ -220,6 +226,9 @@ impl EstParams {
             latency_alt_baseline_s: 1.0,
             comp_delay_d0_windows: crate::gps_accel::COMP_D0_WINDOWS as u32,
             comp_delay_source: DelaySource::Estimate,
+            matched_tau_s: crate::gps_accel::MATCHED_TAU_S,
+            matched_sigma: crate::gps_accel::MATCHED_SIGMA,
+            matched_rate_gain: 0.0,
             latency_prior_s: -1.0,
             latency_prior_fraction: crate::gps_latency::PRIOR_FRACTION,
         }
@@ -437,6 +446,8 @@ pub struct EstRun {
     /// gps_latency: last raw (estimate, standard error), s; the time it
     /// first became confident, and its estimate then.
     pub latency_raw: Option<(f32, f32)>,
+    /// gps_accel::MatchedForce::latency at the end of the run.
+    pub matched_latency: (f32, bool),
     pub latency_confident_t: Option<f32>,
     pub latency_at_confident_s: f32,
     /// gps_latency::LatencyTracker (the compensation's source): when it
@@ -628,6 +639,7 @@ pub fn run_traced(
     let mut tracker = LatencyTracker::new((p.latency_prior_s >= 0.0).then_some(p.latency_prior_s));
     tracker.set_prior_fraction(p.latency_prior_fraction);
     let mut a_kf = [0.0f32; 3];
+    let mut matched = crate::gps_accel::MatchedForce::new(p.matched_tau_s.max(0.01));
     let mut clipped_in_window = false;
     let mut kf_coast = false;
     let mut gps_was_fresh = false;
@@ -808,7 +820,17 @@ pub fn run_traced(
             let gm = libm::sqrtf(ga[0] * ga[0] + ga[1] * ga[1]) / G_MPS2;
             let k_rate = p.mekf.accel_r_rate_gain;
             let sig = sig0 * (1.0 + p.r_k_norm * (an - 1.0).abs() + k_rate * w + p.r_k_gacc * gm);
-            last_applied = !skip && mekf.update_accel_sigma(a_c, sig);
+            matched.push([m[0], m[1], m[2]], mekf.quaternion(), skip);
+            let pair = if p.matched_tau_s > 0.0 { matched.pair(mekf.quaternion()) } else { None };
+            last_applied = !skip
+                && match pair {
+                    Some((world, body)) => mekf.update_vector(
+                        world,
+                        body,
+                        p.matched_sigma * (1.0 + p.matched_rate_gain * w),
+                    ),
+                    None => mekf.update_accel_sigma(a_c, sig),
+                };
             // Firmware: attitude_mekf::thrust_aid_sigma(excluded, armed,
             // fresh). The σ values are overridable here for scans.
             if let Some(fw) = thrust_aid_sigma(skip, armed, gps_accel.is_fresh()) {
@@ -821,6 +843,7 @@ pub fn run_traced(
                     }
                 }
             }
+            matched.corrected(mekf.quaternion());
             if last_applied {
                 out.accel_updates_applied += 1;
             } else {
@@ -953,6 +976,13 @@ pub fn run_traced(
                 }
                 out.tracker_latency_s = tracker.latency_s();
                 gps_accel.update(vn, ve, t - last_fix_t);
+                let latency_s = match p.comp_delay_source {
+                    DelaySource::None => 0.0,
+                    DelaySource::Truth => sc.gps_latency_s,
+                    DelaySource::Estimate => tracker.latency_s(),
+                };
+                matched.on_fix([vn, ve], t - last_fix_t, latency_s);
+                out.matched_latency = matched.latency();
                 last_fix_t = t;
             }
             if let Some(b) = pending_baro.take() {
