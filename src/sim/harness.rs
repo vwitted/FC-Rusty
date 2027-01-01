@@ -15,7 +15,7 @@ use crate::control::position::PositionGains;
 use crate::control::stack::{HoldInputs, InnerInput, InnerLoop, OuterLoop, PositionHold, Setpoint, Tuning};
 use crate::control::attitude::quat_from_euler;
 use crate::control::force_observer::ForceInput;
-use crate::control::trajectory::Path;
+use crate::control::trajectory::{Path, PathAt};
 use crate::imu_filter::Biquad;
 use crate::sim::conditions::{CommandDelay, Conditions, EscTelemetry, PropWashState, RotorVibrationState};
 use crate::sim::degrade::{Degradation, Degrader};
@@ -818,7 +818,7 @@ pub fn run_case(
                         roll_rad: angle[0] * DEG2RAD,
                         pitch_rad: angle[1] * DEG2RAD,
                         yaw_rad: sim.state.yaw * DEG2RAD,
-                        path: h.path.map(|p| p.at(t, h.target_alt)),
+                        path: h.path.map(|path| PathAt { path, t, altitude: h.target_alt }),
                         yaw_target_rad: 0.0,
                         gps_accel_fresh,
                     }),

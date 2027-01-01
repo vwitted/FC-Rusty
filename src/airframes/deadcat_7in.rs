@@ -137,6 +137,17 @@ pub const TUNING_INDI_FLAT: Tuning = Tuning {
     ..TUNING_INDI_TILT
 };
 
+/// `TUNING_INDI_FLAT` with the trajectory MPC for its feedback, and with that
+/// MPC's gain alone. To be compared, not flown.
+pub const TUNING_INDI_MPC: Tuning = Tuning {
+    stack: Stack { position: PositionKind::Mpc, ..TUNING_INDI_FLAT.stack },
+    ..TUNING_INDI_FLAT
+};
+pub const TUNING_INDI_LQR: Tuning = Tuning {
+    stack: Stack { position: PositionKind::Lqr, ..TUNING_INDI_FLAT.stack },
+    ..TUNING_INDI_FLAT
+};
+
 /// INDI as `ga_tune` fitted it with GA_ROBUST=1, before the integral term
 /// existed. Rejects torque best and
 /// tolerates gyro dropouts and a weak motor least. The search pinned the
@@ -162,4 +173,6 @@ pub const TUNINGS: &[(&str, Tuning)] = &[
     ("indi_stiff", TUNING_INDI_STIFF),
     ("indi_tilt", TUNING_INDI_TILT),
     ("indi_flat", TUNING_INDI_FLAT),
+    ("indi_lqr", TUNING_INDI_LQR),
+    ("indi_mpc", TUNING_INDI_MPC),
 ];

@@ -54,7 +54,7 @@ use crate::sim::degrade::{Degradation, Degrader};
 use crate::airframe::Airframe;
 use crate::airframes::RACER_5IN;
 use crate::control::force_observer::ForceInput;
-use crate::control::trajectory::Path;
+use crate::control::trajectory::{Path, PathAt};
 use crate::control::stack::{HoldInputs, InnerInput, InnerLoop, OuterLoop, PositionHold, Setpoint, Tuning};
 use crate::sim::harness::{FailCause, Rates, FLYAWAY_MARGIN_M};
 use crate::sim::mag_sim::{MagSim, MagSimParams};
@@ -1087,7 +1087,7 @@ pub fn run_traced(
                     roll_rad: e[0],
                     pitch_rad: e[1],
                     yaw_rad: e[2],
-                    path: sc.path.map(|p| p.at(t, alt_target)),
+                    path: sc.path.map(|path| PathAt { path, t, altitude: alt_target }),
                     yaw_target_rad: yaw_ref,
                     gps_accel_fresh: gps_accel.is_fresh(),
                 }),

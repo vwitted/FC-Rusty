@@ -57,7 +57,7 @@
 // dependency on the wall clock that would otherwise make the timeout
 // untestable.
 
-use crate::control::trajectory::{FlatPosition, Goal, Motion, PosRef};
+use crate::control::trajectory::{FlatPosition, Goal, Motion, PathAt};
 use crate::control::altitude::AltitudeController;
 use crate::control::position::PositionController;
 
@@ -693,7 +693,10 @@ impl NavState {
             return HoldOutput { roll_rad: o.roll_rad, pitch_rad: o.pitch_rad, swing: o.swing };
         }
         let (target, alt) = match h.path {
-            Some(r) => ([r.p[0], r.p[1]], -r.p[2]),
+            Some(p) => {
+                let r = p.ahead(0.0);
+                ([r.p[0], r.p[1]], -r.p[2])
+            }
             None => (self.pos_target, self.alt_target),
         };
         let o = self.pos_ctrl.update(h.position_ne, h.velocity_ne, target, h.yaw_rad);
@@ -714,7 +717,7 @@ pub struct Hold {
     pub yaw_rad: f32,
     pub yaw_target_rad: f32,
     /// Follow this instead of the targets in `NavState`.
-    pub path: Option<PosRef>,
+    pub path: Option<PathAt>,
     pub dt: f32,
 }
 

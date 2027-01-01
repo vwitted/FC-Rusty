@@ -44,7 +44,7 @@ use crate::control::pid::{PidGains, PidLimits, RatePidController};
 use crate::control::position::{PositionController, PositionGains};
 use crate::control::rotor::{lead, RotorState};
 use crate::flight_log::{flag, InnerRecord};
-use crate::control::trajectory::{FlatPosition, FlatTuning, PosRef};
+use crate::control::trajectory::{FlatPosition, FlatTuning, Law, PathAt};
 
 const DEG2RAD: f32 = core::f32::consts::PI / 180.0;
 const RAD2DEG: f32 = 180.0 / core::f32::consts::PI;
@@ -58,6 +58,12 @@ pub enum PositionKind {
     /// Smooth reference with acceleration and turn rate fed forward, in
     /// three axes together (control::trajectory).
     Flatness,
+    /// `Flatness` with an LQR gain for its feedback (control::traj_mpc).
+    Lqr,
+    /// `Flatness` with its acceleration planned a second ahead within the
+    /// tilt and thrust limits (control::traj_mpc). `Flatness` takes over
+    /// where a plan is late or unusable.
+    Mpc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,7 +316,7 @@ pub struct PositionHold {
     pub yaw_rad: f32,
     pub yaw_target_rad: f32,
     /// Follow this instead of `target_ne` and `altitude_target`.
-    pub path: Option<PosRef>,
+    pub path: Option<PathAt>,
     /// See `modes::NavInputs::gps_accel_fresh`.
     pub gps_accel_fresh: bool,
 }
@@ -331,10 +337,13 @@ impl OuterLoop {
             PositionController::new(tuning.position),
             hover_throttle,
         );
-        nav.flat = match tuning.stack.position {
+        let law = match tuning.stack.position {
             PositionKind::Pd => None,
-            PositionKind::Flatness => Some(FlatPosition::new(model, tuning.flat)),
+            PositionKind::Flatness => Some(Law::Feedback),
+            PositionKind::Lqr => Some(Law::Lqr),
+            PositionKind::Mpc => Some(Law::Mpc),
         };
+        nav.flat = law.map(|law| FlatPosition::new(model, tuning.flat, law, dt));
         Self {
             nav,
             attitude: AttitudeLoop::new(tuning, dt),

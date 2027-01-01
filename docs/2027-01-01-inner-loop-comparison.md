@@ -224,6 +224,34 @@ over 5 % worse in 18 of 54.
   it. 15 deg/s at 30 Hz can, by 20-40 %, before the fit is dropped. Used live
   in that case the aircraft stayed under control.
 
+## Trajectory MPC
+
+`control/traj_mpc.rs`, selected as `PositionKind::Mpc` (`indi_mpc`), and its
+gain without limits or preview as `PositionKind::Lqr` (`indi_lqr`). Neither is
+flown. 20 steps of 50 ms, solved every 50 ms, at most 10 iterations.
+`path_compare`, distance from the path, RMS, m:
+
+| | feedback (flown) | LQR | MPC |
+|---|---|---|---|
+| True state: all 13 cases above, largest difference | | 0.01 | 0.02 |
+| True state: circle 10 m, 10 m/s (46 deg, limit 45) | 4.21 | 2.14 | 0.94 |
+| True state: figure 8 15 m, 14 m/s | 3.07 | 2.29 | 1.22 |
+| True state: circle 10 m, 11 m/s (51 deg) | 6.36 | 5.24 | 6.60 |
+| Estimators: the same three | 5.39, 3.99, 7.26 | 3.63, 3.42, 6.14 | 4.90, 3.24, 7.37 |
+
+(The last row is in the order of the three above it.)
+
+- On paths within the limits the three are one controller.
+- At the limit the MPC is three to four times better than the feedback on
+  true state, and 10-20 % better with the estimators in the loop. There the
+  LQR does as well or better.
+- The existing flight modes stay under 4 m/s² and never reach the limit.
+- Which to use is for plan Task 18 to decide, by its rule.
+- tinympc-rs 0.2.0 has a sign error with an input reference
+  (`set_initial_conditions`: B·u_ref is subtracted from the reference's
+  mismatch, and should be added). `traj_mpc.rs` works around it.
+  `control/mpc.rs` gives no input reference and is not affected.
+
 ## Limits
 
 - `indi` was picked from about 16 settings using the sweep and both halves of

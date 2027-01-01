@@ -52,6 +52,7 @@ pub mod control {
     pub mod rotor;
     pub mod stack;
     pub mod sync_filter;
+    pub mod traj_mpc;
     pub mod trajectory;
 }
 

@@ -17,6 +17,7 @@
 
 use crate::airframe::{Airframe, GRAVITY};
 use crate::control::force_observer::{ForceInput, ForceObserver};
+use crate::control::traj_mpc::{self, MpcStats, MpcTuning, TrajLqr, TrajMpc, PH};
 
 type V3 = [f32; 3];
 
@@ -125,6 +126,8 @@ pub struct FlatTuning {
     pub ki_z: f32,
     /// Smoothing of the force observer, s. 0 turns it off.
     pub observer_tau_s: f32,
+    /// For `Law::Mpc` and `Law::Lqr`, in place of `kp` and `kd`.
+    pub mpc: MpcTuning,
 }
 
 impl FlatTuning {
@@ -134,6 +137,7 @@ impl FlatTuning {
         kd: [1.8, 3.0],
         ki_z: 1.0,
         observer_tau_s: 0.2,
+        mpc: MpcTuning::BASE,
     };
 }
 
@@ -142,8 +146,48 @@ impl FlatTuning {
 pub enum Goal {
     /// Fly to this point and stay. NED, m.
     Point(V3),
-    /// Be exactly here now: a path with its own derivatives.
-    Path(PosRef),
+    /// Follow this path.
+    Path(PathAt),
+}
+
+/// A path, and how far along it we are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathAt {
+    pub path: Path,
+    /// Time on the path now, s, and its altitude, m up.
+    pub t: f32,
+    pub altitude: f32,
+}
+
+impl PathAt {
+    /// Where the path is `s` seconds from now.
+    pub fn ahead(&self, s: f32) -> PosRef {
+        self.path.at(self.t + s, self.altitude)
+    }
+}
+
+/// How position errors become acceleration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Law {
+    /// Proportional and derivative about the reference.
+    Feedback,
+    /// The gain of `traj_mpc`'s problem, without its limits or preview.
+    Lqr,
+    /// `traj_mpc`.
+    Mpc,
+}
+
+enum Planner {
+    Feedback,
+    Lqr(TrajLqr),
+    Mpc {
+        mpc: TrajMpc,
+        /// Outer ticks since the last solve, and ticks per solve.
+        since: u32,
+        every: u32,
+        /// Ticks left before another solve is tried.
+        rest: u32,
+    },
 }
 
 /// The aircraft now. NED; angles in rad, 3-2-1.
@@ -184,6 +228,9 @@ pub struct FlatPosition {
     /// Ran on the previous tick, and on this one. After a gap the reference
     /// starts again from where the aircraft is.
     ran: [bool; 2],
+    planner: Planner,
+    /// Specific force last asked for along the body axis, m/s².
+    lift: f32,
 }
 
 impl FlatPosition {
@@ -196,8 +243,27 @@ impl FlatPosition {
     /// in a fast descent.
     const MIN_LIFT: f32 = 0.3 * GRAVITY;
 
-    pub fn new(model: &Airframe, tuning: FlatTuning) -> Self {
+    /// Longest time a solve may take, s, of the 10 ms an outer tick has.
+    const SOLVE_MAX_S: f32 = 0.005;
+    /// Ticks without the MPC after one that took longer.
+    const REST: u32 = 100;
+
+    /// `dt`: the period `step` will be called at, s. Costs or lags the MPC
+    /// cannot be built from leave the feedback law in its place.
+    pub fn new(model: &Airframe, tuning: FlatTuning, law: Law, dt: f32) -> Self {
+        let planner = match law {
+            Law::Feedback => None,
+            Law::Lqr => TrajLqr::new(&tuning.mpc, dt).map(Planner::Lqr),
+            Law::Mpc => TrajMpc::new(&tuning.mpc, dt).map(|mpc| Planner::Mpc {
+                mpc,
+                since: 0,
+                every: (libm::roundf(tuning.mpc.dt_s / dt) as u32).max(1),
+                rest: 0,
+            }),
+        };
         Self {
+            planner: planner.unwrap_or(Planner::Feedback),
+            lift: GRAVITY,
             tuning,
             model: *model,
             reference: PosRef::ORIGIN,
@@ -217,6 +283,91 @@ impl FlatPosition {
         self.integral_z = 0.0;
         self.forces.reset();
         self.ran = [false; 2];
+    }
+
+    /// What the MPC has done, if there is one.
+    pub fn mpc_stats(&self) -> Option<MpcStats> {
+        match &self.planner {
+            Planner::Mpc { mpc, .. } => Some(mpc.stats()),
+            _ => None,
+        }
+    }
+
+    /// Time the last `step` took, s. Too long, and the feedback law flies
+    /// for the next second: a late command is worse than a simple one.
+    pub fn step_took(&mut self, s: f32) {
+        if let Planner::Mpc { rest, .. } = &mut self.planner {
+            if s > Self::SOLVE_MAX_S {
+                *rest = Self::REST;
+            }
+        }
+    }
+
+    /// The reference as it will be at `k` half steps of the MPC from now.
+    /// Called with `k` rising.
+    fn preview(goal: Goal, limits: RefLimits, now: PosRef, half_s: f32) -> impl FnMut(usize) -> PosRef {
+        // As fine as the reference is made in flight.
+        const FINE: f32 = 0.0125;
+        let sub_steps = libm::ceilf(half_s / FINE).max(1.0) as usize;
+        let (mut r, mut at) = (now, 0);
+        move |k| match goal {
+            Goal::Path(p) => p.ahead(k as f32 * half_s),
+            Goal::Point(target) => {
+                while at < k {
+                    for _ in 0..sub_steps {
+                        RefGen { limits }.step(&mut r, target, half_s / sub_steps as f32);
+                    }
+                    at += 1;
+                }
+                r
+            }
+        }
+    }
+
+    /// Acceleration to command, and whether the reference's own turn rate
+    /// goes with it. The MPC and the LQR command ahead of the lag instead.
+    fn plan(&mut self, goal: Goal, m: &Motion, max_tilt: f32, fresh: bool) -> (V3, bool) {
+        let t = self.tuning;
+        let r = self.reference;
+        let push = self.forces.push();
+        // The acceleration it has: thrust along the body axis, gravity, and
+        // the push.
+        let z = body_down(m.roll, m.pitch, m.yaw);
+        let a_now: V3 =
+            core::array::from_fn(|i| push[i] - z[i] * self.lift + if i == 2 { GRAVITY } else { 0.0 });
+        let x = traj_mpc::state(m.p, m.v, a_now);
+        match &mut self.planner {
+            Planner::Feedback => {}
+            Planner::Lqr(l) => return (l.command(&x, &r), false),
+            Planner::Mpc { mpc, since, every, rest } => {
+                if *rest > 0 {
+                    *rest -= 1;
+                    *since = 0;
+                } else {
+                    let mut good = true;
+                    if fresh {
+                        mpc.reset();
+                        *since = 0;
+                    }
+                    if *since == 0 {
+                        let limits = traj_mpc::Limits {
+                            push,
+                            max_tilt,
+                            lift: [Self::MIN_LIFT, self.model.max_thrust / self.model.mass * 0.8],
+                        };
+                        let ahead = Self::preview(goal, t.limits, r, 0.5 * t.mpc.dt_s);
+                        good = mpc.solve(x, &limits, ahead);
+                    }
+                    if good {
+                        *since = (*since + 1) % *every;
+                        return (mpc.command(&x), false);
+                    }
+                }
+            }
+        }
+        let (ep, ev) = (sub(r.p, m.p), sub(r.v, m.v));
+        let gain = |i: usize| if i == 2 { 1 } else { 0 };
+        (core::array::from_fn(|i| r.a[i] + t.kp[gain(i)] * ep[i] + t.kd[gain(i)] * ev[i]), true)
     }
 
     /// Call every outer tick, in every mode, so that the estimate is ready
@@ -253,7 +404,7 @@ impl FlatPosition {
     pub fn step(&mut self, goal: Goal, m: &Motion, yaw_target: f32, max_tilt: f32, dt: f32) -> FlatOutput {
         let t = self.tuning;
         match goal {
-            Goal::Path(r) => self.reference = r,
+            Goal::Path(p) => self.reference = p.ahead(0.0),
             Goal::Point(target) => {
                 if !self.ran[0] {
                     self.seed(m);
@@ -268,12 +419,12 @@ impl FlatPosition {
                 self.reference.p[1] = m.p[1] + lead[1];
             }
         }
+        let fresh = !self.ran[0];
         self.ran[1] = true;
 
         let r = self.reference;
-        let (ep, ev) = (sub(r.p, m.p), sub(r.v, m.v));
-        let gain = |i: usize| if i == 2 { 1 } else { 0 };
-        let a: V3 = core::array::from_fn(|i| r.a[i] + t.kp[gain(i)] * ep[i] + t.kd[gain(i)] * ev[i]);
+        let ep = sub(r.p, m.p);
+        let (a, with_swing) = self.plan(goal, m, max_tilt, fresh);
 
         // Specific force: what the rotors must supply once the wind has done
         // its part. Height comes first, so a tilt limit shortens the
@@ -291,7 +442,8 @@ impl FlatPosition {
         // The integral scales the thrust and leaves its direction alone: what
         // it corrects is a wrong mass or `max_thrust`, which spoils every axis
         // in the same proportion.
-        let force = self.model.mass * along.max(0.0) * (1.0 - self.integral_z / GRAVITY)
+        self.lift = along.max(0.0);
+        let force = self.model.mass * self.lift * (1.0 - self.integral_z / GRAVITY)
             / self.forces.thrust_ratio();
         let throttle = self.model.throttle_for_thrust(force);
         let out = throttle.clamp(Self::THROTTLE[0], Self::THROTTLE[1]);
@@ -304,7 +456,7 @@ impl FlatPosition {
 
         // up × d(up)/dt. The part of the jerk along `up` changes only the
         // size of the thrust and drops out of the product.
-        let swing = if limited { [0.0; 3] } else { scale(cross(up, r.jerk), 1.0 / size) };
+        let swing = if limited || !with_swing { [0.0; 3] } else { scale(cross(up, r.jerk), 1.0 / size) };
 
         // Angles about the target heading.
         let (sy, cy) = libm::sincosf(yaw_target);
@@ -331,6 +483,9 @@ pub enum Path {
     /// Twice as long as wide; `size` m from the middle to an end, `speed`
     /// m/s at the middle.
     Figure8 { size: f32, speed: f32 },
+    /// The same reference at all times.
+    #[cfg(test)]
+    Fixed(PosRef),
 }
 
 impl Path {
@@ -338,10 +493,16 @@ impl Path {
 
     /// At time `t`, s, and altitude `alt`, m.
     pub fn at(&self, t: f32, alt: f32) -> PosRef {
+        #[cfg(test)]
+        if let Path::Fixed(r) = *self {
+            return r;
+        }
         let w = match *self {
             Path::Circle { radius, speed } => speed / radius,
             // Speed at the crossing is size·w·√2.
             Path::Figure8 { size, speed } => speed / (size * core::f32::consts::SQRT_2),
+            #[cfg(test)]
+            Path::Fixed(_) => 0.0,
         };
         // Phase and its derivatives. The rate rises as 10u³ - 15u⁴ + 6u⁵.
         let u = (t / Self::RAMP_S).clamp(0.0, 1.0);
@@ -372,6 +533,8 @@ impl Path {
             }
             // Gerono: (sin, sin·cos).
             Path::Figure8 { size, .. } => (axis(size, 1.0, 0.0), axis(0.5 * size, 2.0, 0.0)),
+            #[cfg(test)]
+            Path::Fixed(_) => ([0.0; 4], [0.0; 4]),
         };
         PosRef {
             p: [n[0], e[0], -alt],
@@ -397,7 +560,11 @@ mod tests {
     }
 
     fn flat() -> FlatPosition {
-        FlatPosition::new(&DEADCAT_7IN, T)
+        FlatPosition::new(&DEADCAT_7IN, T, Law::Feedback, DT)
+    }
+
+    fn fixed(r: PosRef) -> Goal {
+        Goal::Path(PathAt { path: Path::Fixed(r), t: 0.0, altitude: 0.0 })
     }
 
     fn size(a: V3) -> f32 {
@@ -445,7 +612,7 @@ mod tests {
         let go = |a: V3, yaw: f32| {
             let r = PosRef { a, ..PosRef::ORIGIN };
             let m = Motion { yaw, ..still([0.0; 3]) };
-            flat().step(Goal::Path(r), &m, yaw, TILT, DT)
+            flat().step(fixed(r), &m, yaw, TILT, DT)
         };
         let north = go([2.0, 0.0, 0.0], 0.0);
         assert!(north.pitch_rad < -0.1 && north.roll_rad.abs() < 1e-5, "{north:?}");
@@ -474,7 +641,7 @@ mod tests {
         let at = |t: f32| {
             let r = path.at(t, 5.0);
             let m = Motion { p: r.p, v: r.v, ..still([0.0; 3]) };
-            let o = flat().step(Goal::Path(r), &m, 0.0, TILT, DT);
+            let o = flat().step(fixed(r), &m, 0.0, TILT, DT);
             (scale(body_down(o.roll_rad, o.pitch_rad, 0.0), -1.0), o.swing)
         };
         let h = 0.01;
@@ -522,11 +689,11 @@ mod tests {
     #[test]
     fn respects_the_tilt_limit_and_keeps_height_first() {
         let r = PosRef { a: [30.0, 0.0, 0.0], ..PosRef::ORIGIN };
-        let o = flat().step(Goal::Path(r), &still([0.0; 3]), 0.0, 20.0 * D2R, DT);
+        let o = flat().step(fixed(r), &still([0.0; 3]), 0.0, 20.0 * D2R, DT);
         assert!((o.pitch_rad + 20.0 * D2R).abs() < 1e-3, "{o:?}");
         // Falling faster than gravity has no thrust direction.
         let r = PosRef { a: [1.0, 0.0, 30.0], ..PosRef::ORIGIN };
-        let o = flat().step(Goal::Path(r), &still([0.0; 3]), 0.0, TILT, DT);
+        let o = flat().step(fixed(r), &still([0.0; 3]), 0.0, TILT, DT);
         assert!(o.pitch_rad.is_finite() && o.pitch_rad.abs() < 20.0 * D2R && o.throttle >= 0.1, "{o:?}");
     }
 
@@ -543,7 +710,7 @@ mod tests {
 
     use crate::airframes::deadcat_7in::{TUNING_INDI_FLAT, TUNING_INDI_TILT};
     use crate::control::modes::{capture_targets, note_mode_change, EntryState, FlightMode, NavEvent, NavInputs, PosEstimate};
-    use crate::control::stack::{InnerInput, InnerLoop, OuterLoop, Tuning};
+    use crate::control::stack::{InnerInput, InnerLoop, OuterLoop, PositionKind, Stack, Tuning};
     use crate::sim::{MotorForces, QuadSim};
 
     struct Flight {
@@ -717,5 +884,63 @@ mod tests {
         let start = [0.0, 0.0, -10.0];
         let f = fly(&TUNING_INDI_FLAT, FlightMode::PosHold, start, 0.0, 1.0, false, 1.3, 4.0);
         assert!((f.end[2] - start[2]).abs() < 0.3, "{:?}", f.end);
+    }
+
+    fn with(position: PositionKind) -> Tuning {
+        Tuning { stack: Stack { position, ..TUNING_INDI_FLAT.stack }, ..TUNING_INDI_FLAT }
+    }
+
+    /// Every law in the slot holds in wind without an offset, and brings the
+    /// aircraft home and down through the firmware's mode logic.
+    #[test]
+    fn the_planned_laws_fly_the_same_missions() {
+        for kind in [PositionKind::Lqr, PositionKind::Mpc] {
+            let t = with(kind);
+            let start = [5.0, -3.0, -10.0];
+            let f = fly(&t, FlightMode::PosHold, start, 12.0, 1.0, false, 1.0, 14.0);
+            assert!(size(sub(f.end, start)) < 0.15, "{kind:?} in wind: {:?}", f.end);
+            for thrust in [1.0, 0.7] {
+                let f = fly(&t, FlightMode::GpsHome, [30.0, -20.0, -12.0], 4.0, thrust, true, 1.0, 150.0);
+                assert!(
+                    f.event == Some(NavEvent::AutoLandComplete)
+                        && f.touchdown_speed < 0.9
+                        && f.max_tilt_deg < 40.0
+                        && f.max_speed < 12.0
+                        && libm::hypotf(f.end[0], f.end[1]) < 1.0,
+                    "{kind:?} thrust x{thrust}: {:?}, touch {:.2} m/s, tilt {:.1}, speed {:.1}, end {:?}",
+                    f.event, f.touchdown_speed, f.max_tilt_deg, f.max_speed, f.end
+                );
+            }
+        }
+    }
+
+    /// A solve that took too long hands over to the feedback law for a
+    /// second, and then is tried again.
+    #[test]
+    fn a_late_solve_uses_the_feedback_law() {
+        let m = still([1.0, 0.0, 0.0]);
+        let goal = Goal::Point([1.0, 0.0, 0.0]);
+        let mut c = FlatPosition::new(&DEADCAT_7IN, T, Law::Mpc, DT);
+        let mut plain = flat();
+        let mut run = |c: &mut FlatPosition| {
+            c.begin_tick();
+            c.step(goal, &m, 0.0, TILT, DT)
+        };
+        run(&mut c);
+        run(&mut plain);
+        let solves = |c: &FlatPosition| c.mpc_stats().unwrap().solves;
+        assert_eq!(solves(&c), 1);
+        c.step_took(0.008);
+        for _ in 0..FlatPosition::REST {
+            assert_eq!(run(&mut c), run(&mut plain));
+        }
+        assert_eq!(solves(&c), 1);
+        run(&mut c);
+        assert_eq!(solves(&c), 2);
+        c.step_took(0.001);
+        for _ in 0..50 {
+            run(&mut c);
+        }
+        assert_eq!(solves(&c), 12, "one solve in five ticks");
     }
 }

@@ -313,8 +313,12 @@ Recursive least squares on filtered increments, following Blaha et al. equations
 - `Lqr` is the same model with constraints off. On this linear model it equals the document's time-varying LQR baseline.
 - If a solve is non-finite or late, the DFBC output is used for that tick.
 
-- [ ] Tests: `unconstrained_matches_lqr` (1 %); `tilt_cone_holds` (within 1° after the cap); `steady_wind_leaves_no_offset`; `infeasible_reference_stays_finite`; `bridge_matches_plan_on_nominal`; `late_solve_uses_dfbc`.
-- [ ] Implement, commit.
+- [x] Tests: `unconstrained_matches_lqr` (1 %); `tilt_cone_holds` (within 1° after the cap); `steady_wind_leaves_no_offset`; `infeasible_reference_stays_finite`; `bridge_matches_plan_on_nominal`; `late_solve_uses_dfbc`.
+- [x] Implemented 2027-01-01. Changed from the design:
+  - Solved once per 50 ms step and not at 100 Hz. The solver shifts its warm start by one step at every solve. Feedback along the plan runs at 100 Hz.
+  - No velocity limit: the reference already keeps to one, and on a prescribed path it would fight the path.
+  - No delay compensation yet: it needs the solve time from Task 17.
+  - `tinympc-rs` adds its penalty to every state's cost, constrained or not, and has a sign error with an input reference. Both are allowed for, and `unconstrained_matches_lqr` and `follows_a_path_it_can_fly` would show it.
 
 ### Task 17: On-target timing and firmware integration
 

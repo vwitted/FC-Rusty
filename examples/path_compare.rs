@@ -3,6 +3,8 @@
 //   cargo run --release --example path_compare --no-default-features \
 //        --target <host triple> -- <tuning>...
 //   PLANT=<airframe>   default deadcat_7in
+//   MPC_QP, MPC_QV, MPC_QPZ, MPC_QVZ, MPC_RHO, MPC_ITER, MPC_DT
+//                      control::traj_mpc::MpcTuning, for indi_mpc and indi_lqr
 //   LIVE_ID=1          let INDI use control::online_id's estimates
 //   FLAT_KP, FLAT_KD   horizontal gains of the flatness option
 //   FLAT_OBSERVER      smoothing of its force observer, s; 0 is off
@@ -39,6 +41,12 @@ fn main() {
         .iter()
         .map(|n| airframes::tuning(&frame, n).unwrap_or_else(|| panic!("no tuning '{n}'")))
         .map(|mut t| {
+            let m = &mut t.flat.mpc;
+            m.q_pos = [env("MPC_QP").unwrap_or(m.q_pos[0]), env("MPC_QPZ").unwrap_or(m.q_pos[1])];
+            m.q_vel = [env("MPC_QV").unwrap_or(m.q_vel[0]), env("MPC_QVZ").unwrap_or(m.q_vel[1])];
+            m.rho = env("MPC_RHO").unwrap_or(m.rho);
+            m.max_iter = env("MPC_ITER").map_or(m.max_iter, |v| v as usize);
+            m.dt_s = env("MPC_DT").unwrap_or(m.dt_s);
             t.live_id = std::env::var("LIVE_ID").is_ok();
             let f = &mut t.flat;
             f.kp = [env("FLAT_KP").unwrap_or(f.kp[0]), env("FLAT_KPZ").unwrap_or(f.kp[1])];
@@ -52,7 +60,7 @@ fn main() {
     let circle = |radius, speed| Some(Path::Circle { radius, speed });
     let eight = |size, speed| Some(Path::Figure8 { size, speed });
     // Path, wind m/s, true thrust over the figure the controllers hold.
-    let cases: [(&str, Option<Path>, f32, f32); 13] = [
+    let cases: [(&str, Option<Path>, f32, f32); 16] = [
         ("hold", None, 0.0, 1.0),
         ("hold, wind 5", None, 5.0, 1.0),
         ("hold, wind 10", None, 10.0, 1.0),
@@ -64,6 +72,9 @@ fn main() {
         ("circle 10 m, 8 m/s", circle(10.0, 8.0), 0.0, 1.0),
         ("figure 8 15 m, 5 m/s", eight(15.0, 5.0), 0.0, 1.0),
         ("figure 8 15 m, 9 m/s", eight(15.0, 9.0), 0.0, 1.0),
+        ("circle 10 m, 10 m/s", circle(10.0, 10.0), 0.0, 1.0),
+        ("circle 10 m, 11 m/s", circle(10.0, 11.0), 0.0, 1.0),
+        ("figure 8 15 m, 14 m/s", eight(15.0, 14.0), 0.0, 1.0),
         ("figure 8, 9 m/s, wind 8", eight(15.0, 9.0), 8.0, 1.0),
         ("circle 6 m/s, thrust x0.7", circle(10.0, 6.0), 0.0, 0.7),
     ];

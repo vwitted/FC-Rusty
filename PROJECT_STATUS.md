@@ -325,6 +325,12 @@ d`).
     `scripts/bench-fit.sh` works out each result. What to measure, in order:
     TUNING_DETAILS.md.
 
+15. **Trajectory MPC as an option (2027-01-01). Host-tested; not selected.**
+    `control/traj_mpc.rs`: tilt and thrust limits over the next second, with
+    the feedback law taking over from a late or unusable plan. It helps only
+    at the tilt limit, which no flight mode reaches. Not yet timed on the
+    board (plan Task 17). Results: docs/2027-01-01-inner-loop-comparison.md.
+
 ## ****Alpha Complete 03-05-2026****
 
 ### post-Alpha tweaks
@@ -547,6 +553,7 @@ All host-tested (`cargo test --lib --no-default-features --target x86_64-unknown
 | Altitude hold    | `control/altitude.rs`    | PID + hover feedforward, anti-windup, gated on PosKF.ready   |
 | Position PD      | `control/position.rs`    | Horizontal hold, world→body rotation, tilt-limited. Option, not selected |
 | Identification   | `control/online_id.rs`   | Motor effect and lag from flight, as multiples of the airframe file. Logged; live use off |
+| Trajectory MPC   | `control/traj_mpc.rs`    | 9-state, tilt cone, 1 s ahead; and its LQR gain alone. Options, not selected |
 | Force observer   | `control/force_observer.rs` | Wind, and the error of the thrust figure, from accelerometer and rotor speed. Flown in the position modes |
 | Trajectory       | `control/trajectory.rs`  | Smooth reference and flatness map, three axes. Flown in the position modes |
 | Quad-X mixer     | `control/mixer.rs`       | Airmode + no-airmode paths, phantom-thrust prevention         |
