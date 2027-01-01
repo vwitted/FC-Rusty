@@ -9,7 +9,7 @@
 // Three guards, because an unguarded GA reliably produces a number that
 // looks wonderful and means nothing:
 //
-//   1. The search may only touch `Tunables` (gains, cutoff, D filter). The
+//   1. The search may only touch `Tuning` (gains, cutoff, D filter). The
 //      plant, disturbances and degradation live in `HarnessCfg` and are
 //      fixed. A search allowed to touch those tunes the exam, not the
 //      controller.
@@ -31,15 +31,15 @@
 //        --target $(rustc -vV | sed -n 's/^host: //p')
 //   GA_POP=48 GA_GENS=40 GA_SEED=7 GA_THREADS=8 ... (all optional)
 
-use fc_rusty::control::altitude::AltitudeGains;
 use fc_rusty::control::pid::{PidGains, PidLimits};
 use fc_rusty::sim::degrade::{ChannelFault, Degradation};
 use fc_rusty::sim::dual_imu::DualImuConfig;
 use fc_rusty::sim::harness::{
-    run_case, AttitudeStep, HarnessCfg, Metrics, Tunables,
+    run_case, AttitudeStep, HarnessCfg, Metrics,
 };
 use fc_rusty::sim::sensors::Rng;
-use fc_rusty::sim::QuadParams;
+use fc_rusty::airframes;
+use fc_rusty::control::stack::{PidTuning, Tuning};
 use core::derive;
 
 /// Flights are shorter than the sweep's 10 s: both disturbances land by 5 s,
@@ -90,52 +90,50 @@ const GENES: [Gene; N_GENES] = [
 const GENE_NAMES: [&str; N_GENES] =
     ["rate_kp", "rate_ki", "rate_kd", "yaw_kp", "yaw_ki", "gyro_fc", "d_tau"];
 
-fn to_tunables(g: &[f32; N_GENES]) -> Tunables {
-    Tunables {
-        rate: PidGains {
-            kp: GENES[0].decode(g[0]),
-            ki: GENES[1].decode(g[1]),
-            kd: GENES[2].decode(g[2]),
-        },
-        yaw: PidGains {
-            kp: GENES[3].decode(g[3]),
-            ki: GENES[4].decode(g[4]),
-            kd: 0.0,
-        },
-        limits: PidLimits {
-            integral_max: 0.3,
-            output_max: 0.5,
-            d_lpf_tau_s: GENES[6].decode(g[6]),
+fn to_tuning(g: &[f32; N_GENES]) -> Tuning {
+    Tuning {
+        pid: PidTuning {
+            rate: PidGains {
+                kp: GENES[0].decode(g[0]),
+                ki: GENES[1].decode(g[1]),
+                kd: GENES[2].decode(g[2]),
+            },
+            yaw: PidGains {
+                kp: GENES[3].decode(g[3]),
+                ki: GENES[4].decode(g[4]),
+                kd: 0.0,
+            },
+            limits: PidLimits {
+                integral_max: 0.3,
+                output_max: 0.5,
+                d_lpf_tau_s: GENES[6].decode(g[6]),
+            },
+            // Not a gene: FLAT_MIXER=1 asks what the gains look like
+            // without the collective trim.
+            geometry_mixer: std::env::var("FLAT_MIXER").is_err(),
         },
         gyro_fc_hz: GENES[5].decode(g[5]),
-        // Fixed on purpose -- see the header.
-        alt: AltitudeGains { kp: 0.15, kd: 0.1, ki: 0.05 },
-        // Not a tuned gene: it is a statement about the airframe, not a
-        // gain. Set from the environment so a run can ask what the gains
-        // look like with the collective trim removed.
-        geometry_mixer: std::env::var("GEOMETRY_MIXER").is_ok(),
-        // Everything the search does not tune comes from the firmware
-        // baseline, so a field added later joins the fixed set rather than
-        // silently becoming a zero.
-        ..Tunables::firmware()
+        // Everything the search does not tune, the altitude gains included
+        // (see the header), stays at the baseline.
+        ..Tuning::BASE
     }
 }
 
 /// Invert the mapping, so the firmware's own values can be injected into the
 /// starting population. A search that cannot even represent the incumbent
 /// cannot be said to have beaten it.
-fn from_tunables(t: &Tunables) -> [f32; N_GENES] {
+fn from_tuning(t: &Tuning) -> [f32; N_GENES] {
     let enc = |gene: Gene, v: f32| {
         ((v.max(gene.lo) / gene.lo).ln() / (gene.hi / gene.lo).ln()).clamp(0.0, 1.0)
     };
     [
-        enc(GENES[0], t.rate.kp),
-        enc(GENES[1], t.rate.ki),
-        enc(GENES[2], t.rate.kd),
-        enc(GENES[3], t.yaw.kp),
-        enc(GENES[4], t.yaw.ki),
+        enc(GENES[0], t.pid.rate.kp),
+        enc(GENES[1], t.pid.rate.ki),
+        enc(GENES[2], t.pid.rate.kd),
+        enc(GENES[3], t.pid.yaw.kp),
+        enc(GENES[4], t.pid.yaw.ki),
         enc(GENES[5], t.gyro_fc_hz),
-        enc(GENES[6], t.limits.d_lpf_tau_s),
+        enc(GENES[6], t.pid.limits.d_lpf_tau_s),
     ]
 }
 
@@ -314,7 +312,7 @@ fn cost(m: &Metrics, total_s: f32) -> f64 {
     }
 }
 
-fn evaluate(h: &HarnessCfg, tun: &Tunables, cases: &[Case]) -> f64 {
+fn evaluate(h: &HarnessCfg, tun: &Tuning, cases: &[Case]) -> f64 {
     let mut total = 0.0;
     for c in cases {
         let hc = c.cfg(h);
@@ -325,7 +323,7 @@ fn evaluate(h: &HarnessCfg, tun: &Tunables, cases: &[Case]) -> f64 {
 
 /// How many of `cases` this genome actually completes. Reported alongside
 /// cost because a mean can hide "survives 11 of 12".
-fn survived(h: &HarnessCfg, tun: &Tunables, cases: &[Case]) -> usize {
+fn survived(h: &HarnessCfg, tun: &Tuning, cases: &[Case]) -> usize {
     cases
         .iter()
         .filter(|c| {
@@ -362,19 +360,19 @@ fn tournament(pop: &[([f32; N_GENES], f64)], rng: &mut Rng, k: usize) -> [f32; N
 /// firmware's where it does not) is exactly the sort of thing that must be
 /// measured rather than assumed -- it is a set the GA itself never evaluated.
 fn eval_mode(h: &HarnessCfg, train: &[Case], hold: &[Case]) {
-    let mut t = Tunables::firmware();
+    let mut t = Tuning::BASE;
     let g = |k: &str, d: f32| env_f32(k, d);
-    t.rate.kp = g("EVAL_KP", t.rate.kp);
-    t.rate.ki = g("EVAL_KI", t.rate.ki);
-    t.rate.kd = g("EVAL_KD", t.rate.kd);
-    t.yaw.kp = g("EVAL_YAW_KP", t.yaw.kp);
-    t.yaw.ki = g("EVAL_YAW_KI", t.yaw.ki);
+    t.pid.rate.kp = g("EVAL_KP", t.pid.rate.kp);
+    t.pid.rate.ki = g("EVAL_KI", t.pid.rate.ki);
+    t.pid.rate.kd = g("EVAL_KD", t.pid.rate.kd);
+    t.pid.yaw.kp = g("EVAL_YAW_KP", t.pid.yaw.kp);
+    t.pid.yaw.ki = g("EVAL_YAW_KI", t.pid.yaw.ki);
     t.gyro_fc_hz = g("EVAL_FC", t.gyro_fc_hz);
-    t.limits.d_lpf_tau_s = g("EVAL_DTAU", t.limits.d_lpf_tau_s);
+    t.pid.limits.d_lpf_tau_s = g("EVAL_DTAU", t.pid.limits.d_lpf_tau_s);
 
     println!("candidate: kp {:.6} ki {:.6} kd {:.6} yaw_kp {:.6} yaw_ki {:.6} fc {:.1} d_tau {:.5}",
-             t.rate.kp, t.rate.ki, t.rate.kd, t.yaw.kp, t.yaw.ki,
-             t.gyro_fc_hz, t.limits.d_lpf_tau_s);
+             t.pid.rate.kp, t.pid.rate.ki, t.pid.rate.kd, t.pid.yaw.kp, t.pid.yaw.ki,
+             t.gyro_fc_hz, t.pid.limits.d_lpf_tau_s);
     println!("  train   {:8.2}  ({}/{} survive)",
              evaluate(h, &t, train), survived(h, &t, train), train.len());
     println!("  holdout {:8.2}  ({}/{} survive)",
@@ -397,11 +395,10 @@ fn main() {
     // error is a 2x gain error — gains fitted at one thrust do partly
     // transfer to another, but not exactly, and that is the whole risk of
     // tuning in sim.
-    let mut plant = match std::env::var("PLANT").as_deref() {
-        Ok("deadcat") => QuadParams::deadcat_7in(),
-        Ok("default") | Err(_) => QuadParams::default(),
-        Ok(other) => panic!("PLANT={other}: expected 'deadcat' or 'default'"),
-    };
+    let name = std::env::var("PLANT").unwrap_or_else(|_| "default".into());
+    let mut plant = airframes::find(&name).unwrap_or_else(|| {
+        panic!("PLANT={name}: expected one of {:?}", airframes::ALL.iter().map(|a| a.name).collect::<Vec<_>>())
+    });
     if let Some(v) = std::env::var("PLANT_THRUST").ok().and_then(|v| v.parse().ok()) {
         plant.max_thrust = v;
     }
@@ -417,7 +414,7 @@ fn main() {
         dual: false,
         dual_cfg: DualImuConfig::none(),
         cmd: AttitudeStep::NONE, // per-case; see evaluate()
-        // Same reason as to_tunables: inherit the rest, so the scenario the
+        // Same reason as to_tuning: inherit the rest, so the scenario the
         // search optimises against does not quietly change shape whenever
         // the harness grows a knob.
         ..HarnessCfg::firmware_rates(plant)
@@ -435,14 +432,15 @@ fn main() {
             .map(|t| t.trim().parse().expect("GA_EVAL: expected 7 comma-separated numbers"))
             .collect();
         assert_eq!(vals.len(), N_GENES, "GA_EVAL needs {N_GENES} values: {}", GENE_NAMES.join(","));
-        let t = Tunables {
-            rate: PidGains { kp: vals[0], ki: vals[1], kd: vals[2] },
-            yaw: PidGains { kp: vals[3], ki: vals[4], kd: 0.0 },
-            limits: PidLimits { integral_max: 0.3, output_max: 0.5, d_lpf_tau_s: vals[6] },
+        let t = Tuning {
+            pid: PidTuning {
+                rate: PidGains { kp: vals[0], ki: vals[1], kd: vals[2] },
+                yaw: PidGains { kp: vals[3], ki: vals[4], kd: 0.0 },
+                limits: PidLimits { integral_max: 0.3, output_max: 0.5, d_lpf_tau_s: vals[6] },
+                geometry_mixer: std::env::var("FLAT_MIXER").is_err(),
+            },
             gyro_fc_hz: vals[5],
-            alt: AltitudeGains { kp: 0.15, kd: 0.1, ki: 0.05 },
-            geometry_mixer: std::env::var("GEOMETRY_MIXER").is_ok(),
-            ..Tunables::firmware()
+            ..Tuning::BASE
         };
         let (tr, ho) = (training_set(), holdout_set());
         println!("GA_EVAL  train {:8.2} ({}/{})   holdout {:8.2} ({}/{})",
@@ -459,7 +457,8 @@ fn main() {
         return;
     }
 
-    let base = Tunables::firmware();
+    let mut base = Tuning::BASE;
+    base.pid.geometry_mixer = std::env::var("FLAT_MIXER").is_err();
     let base_train = evaluate(&h, &base, &train);
     let base_hold = evaluate(&h, &base, &hold);
 
@@ -479,7 +478,7 @@ fn main() {
     // the firmware's own values means "the GA beat it" is a real comparison
     // rather than an artefact of the incumbent being unrepresentable.
     let mut genomes: Vec<[f32; N_GENES]> = Vec::with_capacity(pop_size);
-    genomes.push(from_tunables(&base));
+    genomes.push(from_tuning(&base));
     while genomes.len() < pop_size {
         let mut g = [0.0f32; N_GENES];
         for x in g.iter_mut() {
@@ -488,7 +487,7 @@ fn main() {
         genomes.push(g);
     }
 
-    let mut best_overall = (from_tunables(&base), base_train);
+    let mut best_overall = (from_tuning(&base), base_train);
     // Generation at which the incumbent was last beaten by more than a
     // rounding error, for the stall warning at the end.
     let mut last_gain_gen: usize = 0;
@@ -507,7 +506,7 @@ fn main() {
                     handles.push(s.spawn(move || {
                         let v: Vec<f64> = gs
                             .iter()
-                            .map(|g| evaluate(h, &to_tunables(g), train))
+                            .map(|g| evaluate(h, &to_tuning(g), train))
                             .collect();
                         (ci * chunk, v)
                     }));
@@ -533,7 +532,7 @@ fn main() {
             best_overall = pop[0];
         }
 
-        let bt = to_tunables(&pop[0].0);
+        let bt = to_tuning(&pop[0].0);
         println!("{:>4} {:>10.2} {:>10.2} {:>7}/{:<2} {:>7}/{:<2}",
                  generation, pop[0].1, evaluate(&h, &bt, &hold),
                  survived(&h, &bt, &train), train.len(),
@@ -557,13 +556,13 @@ fn main() {
         genomes = next;
     }
 
-    let best = to_tunables(&best_overall.0);
+    let best = to_tuning(&best_overall.0);
     println!();
     println!("=== best genome ===");
     for (i, name) in GENE_NAMES.iter().enumerate() {
         println!("  {:<8} {:>12.6}   (firmware {:>10.6})",
                  name, GENES[i].decode(best_overall.0[i]),
-                 GENES[i].decode(from_tunables(&base)[i]));
+                 GENES[i].decode(from_tuning(&base)[i]));
     }
     println!();
     println!("             train {:8.2} ({}/{})   holdout {:8.2} ({}/{})",

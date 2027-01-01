@@ -36,7 +36,8 @@ use fc_rusty::control::mpc::AttitudeMpc;
 use fc_rusty::control::pid::{PidGains, PidLimits, RatePidController};
 use fc_rusty::estimation::PosKf;
 use fc_rusty::sim::sensors::{BaroSim, GpsSim};
-use fc_rusty::sim::{MotorForces, QuadParams, QuadSim};
+use fc_rusty::airframes::RACER_5IN;
+use fc_rusty::sim::{MotorForces, QuadSim};
 
 use core::f32::consts::PI;
 use nalgebra::{Rotation3, Vector3};
@@ -45,7 +46,7 @@ const DEG2RAD: f32 = PI / 180.0;
 const RAD2DEG: f32 = 180.0 / PI;
 
 fn main() {
-    let params = QuadParams::default();
+    let params = RACER_5IN;
     let hover_throttle = params.hover_throttle();
 
     println!("=== Hover sim: MPC + PID + altitude + noisy sensors + KF ===");

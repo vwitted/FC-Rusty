@@ -9,10 +9,11 @@
 use fc_rusty::control::altitude::{AltitudeController, AltitudeGains};
 use fc_rusty::control::mixer::{ControlDemand, QUAD_X};
 use fc_rusty::control::pid::{PidGains, PidLimits, RatePidController};
-use fc_rusty::sim::{MotorForces, QuadParams, QuadSim};
+use fc_rusty::airframes::RACER_5IN;
+use fc_rusty::sim::{MotorForces, QuadSim};
 
 fn main() {
-    let params = QuadParams::default();
+    let params = RACER_5IN;
     let hover_throttle = params.hover_throttle();
 
     println!("=== Quadcopter Hover Simulation (PID + Alt Hold) ===");

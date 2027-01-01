@@ -8,19 +8,16 @@
 // read the environment or print. Callers do both. Tracing is a callback.
 
 use crate::attitude_mekf::{AttitudeMekf, MekfParams};
-use crate::control::altitude::{AltitudeController, AltitudeGains};
-use crate::control::mixer::{ControlDemand, Mixer, DEADCAT_7IN, QUAD_X};
-use crate::control::mpc::{AttitudeMpc, MpcModel};
-use crate::control::modes::{
-    nav_step, FlightMode, NavInputs, NavState, PosEstimate,
-};
-use crate::control::position::{PositionController, PositionGains};
-use crate::control::pid::{PidGains, PidLimits, RatePidController};
+use crate::airframe::Airframe;
+use crate::control::modes::{FlightMode, NavInputs, PosEstimate};
+use crate::control::mpc::MPC_DT;
+use crate::control::position::PositionGains;
+use crate::control::stack::{HoldInputs, InnerLoop, OuterLoop, PositionHold, Tuning};
 use crate::imu_filter::Biquad;
 use crate::sim::degrade::{Degradation, Degrader};
 use crate::sim::sensors::GpsSim;
 use crate::sim::dual_imu::{DualImu, DualImuConfig};
-use crate::sim::{MotorForces, QuadParams, QuadSim};
+use crate::sim::{MotorForces, QuadSim};
 
 use core::f32::consts::PI;
 
@@ -45,19 +42,13 @@ impl Rates {
     pub fn inner_hz(&self) -> f32 { 1.0 / self.dt }
     pub fn outer_hz(&self) -> f32 { 1.0 / (self.dt * self.outer_div as f32) }
 
-    /// The MPC model for this preset, discretised for its outer period.
+    /// Outer period, seconds: what the attitude loop is discretised for.
     ///
-    /// The firmware preset returns `MpcModel::FIRMWARE` exactly. Its period
-    /// computed as `dt * outer_div` in f32 is not bit-equal to `MPC_DT`, and
-    /// on 2026-09-13 that last-bit difference moved 19 sweep rows and one
-    /// failure count, so the firmware case must not go through the
-    /// arithmetic. Other presets get a model for their own period.
-    pub fn mpc_model(&self) -> MpcModel {
-        if *self == Rates::FIRMWARE {
-            MpcModel::FIRMWARE
-        } else {
-            MpcModel { dt: self.dt * self.outer_div as f32, ..MpcModel::FIRMWARE }
-        }
+    /// The firmware preset returns `MPC_DT` exactly. `dt * outer_div` in f32
+    /// is not bit-equal to it, and on 2026-09-13 that last-bit difference
+    /// moved 19 sweep rows and one failure count.
+    pub fn outer_dt(&self) -> f32 {
+        if *self == Rates::FIRMWARE { MPC_DT } else { self.dt * self.outer_div as f32 }
     }
 }
 
@@ -153,122 +144,6 @@ impl Metrics {
     }
 }
 
-/// Which controller turns attitude error into rate setpoints.
-///
-/// The point of having two is to ask whether the MPC earns its compute.
-/// It is the expensive part of the stack -- an ADMM solve every 10 ms on
-/// an H7 -- and nothing here has ever compared it against the thing every
-/// other flight controller does.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AttitudeMode {
-    /// The firmware's cascaded MPC (control::mpc).
-    Mpc,
-    /// Classic angle mode: rate_sp = kp * angle_error, clamped. Pure
-    /// proportional, which is what Betaflight and friends actually run --
-    /// damping comes from the rate loop underneath, not from a D term
-    /// here. Deliberately the standard version rather than a souped-up one,
-    /// because the question is whether MPC beats the ORDINARY alternative.
-    AnglePid { kp: f32, max_rate_dps: f32 },
-}
-
-/// Everything a tuner is allowed to change.
-///
-/// Deliberately narrow. The plant, the disturbances and the degradation are
-/// the EXAM; these are the answers. Letting a search touch the first three
-/// would let it tune the test rather than the controller.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Tunables {
-    pub rate: PidGains,
-    pub yaw: PidGains,
-    pub limits: PidLimits,
-    /// Gyro low-pass cutoff, Hz. 0 disables the filter.
-    pub gyro_fc_hz: f32,
-    /// Which attitude controller to run.
-    pub attitude: AttitudeMode,
-    /// Position controller's max tilt, degrees. Bounds horizontal
-    /// acceleration to g*tan(tilt), and hence cruise and wind-holding
-    /// speed to sqrt(m*a/drag_k).
-    ///
-    /// The firmware ships 15 deg, whose own comment calls it "conservative
-    /// (GPS rescue)" -- and which caps rescue at ~15.6 m/s of wind, i.e.
-    /// conservative in calm air and the reason it cannot get home in a gale.
-    /// The justification for keeping it low was estimator degradation under
-    /// sustained lateral acceleration, and that justification is largely
-    /// spent once the accel update is compensated.
-    ///
-    /// Station-keeping with the MEKF in the loop, att_rms / pos_rms:
-    ///
-    ///   UNCOMPENSATED           15 deg        30 deg        45 deg
-    ///     20 m/s              8/8 drift    12.5 / 9.0    14.7 / 5.6
-    ///     25 m/s              8/8 drift    25.1 / 57     29.3 / 14.5
-    ///     33 m/s              8/8 drift    8/8 drift     8/8 CRASH
-    ///
-    ///   GPS-COMPENSATED         15 deg        30 deg        45 deg
-    ///     20 m/s          3.3 / 51 (5/8)   4.7 / 5.3     5.3 / 5.3
-    ///     25 m/s              8/8 drift    5.3 / 28      8.5 / 8.3
-    ///     33 m/s              8/8 drift    8/8 drift    13.4 / 44 (1/8)
-    ///
-    /// Compensation removes the CRASH at high tilt entirely and cuts
-    /// attitude error at 45 deg by about two thirds. So the cost that
-    /// justified 15 deg is mostly gone, and raising the limit becomes
-    /// defensible.
-    ///
-    /// The obvious follow-on -- gate the high limit on
-    /// gps_accel::GpsAccelEstimator::is_fresh, fall back to 15 deg when it
-    /// is stale -- was then built (`--tilt-gate`, HarnessCfg::pos_tilt_gate)
-    /// and MEASURED, and it does not pay. Over 30 s flights the fallback
-    /// saves the 33 m/s case, where uncompensated 45 deg diverges, and
-    /// loses the aircraft outright at 20 and 25 m/s, where 45 deg holds
-    /// station and 15 deg drifts away 8/8. It is off by default; the
-    /// numbers are on control::position::PositionGains::max_tilt_rad_degraded.
-    ///
-    /// A duration budget ("30 deg for 3 s") was considered and rejected for
-    /// the sustained case: holding against wind needs high tilt
-    /// indefinitely, so a budget is the low limit with extra steps, and it
-    /// can limit-cycle -- expire, drift, recover, fight, expire.
-    pub pos_max_tilt_deg: f32,
-    /// MPC output command bound, deg/s. 0 keeps the firmware's MAX_CMD_RAD.
-    pub mpc_cmd_bound_dps: f32,
-    /// MPC iteration cap per solve. The firmware's is sized for its 100 Hz
-    /// budget; a cost search lifts it so a long horizon is not scored as
-    /// worse merely for being under-solved.
-    pub mpc_max_iter: usize,
-    pub alt: AltitudeGains,
-    /// Use the geometry-derived mix matrix (`mixer::DEADCAT_7IN`) instead
-    /// of `QUAD_X`. They differ only in the thrust column, which balances
-    /// the collective against a centre of gravity that is not at the
-    /// motor centroid. Only meaningful against a plant that HAS that
-    /// asymmetry -- on a symmetric frame the two matrices are identical.
-    pub geometry_mixer: bool,
-}
-
-impl Tunables {
-    /// Exactly what main.rs flies today. The baseline any search must beat.
-    pub fn firmware() -> Self {
-        Self {
-            rate: PidGains { kp: 0.02, ki: 0.005, kd: 0.001 },
-            yaw: PidGains { kp: 0.03, ki: 0.005, kd: 0.0 },
-            limits: PidLimits { integral_max: 0.3, output_max: 0.5, d_lpf_tau_s: 0.008 },
-            gyro_fc_hz: 150.0,
-            attitude: AttitudeMode::Mpc,
-            // Read from the firmware's own default rather than restated.
-            // It was restated, as 15.0, and went stale the moment 6dbb5f8
-            // raised the real default to 45 -- so every sweep since has
-            // reported "firmware baseline" while flying a tilt limit the
-            // firmware does not use. A doc comment saying "exactly what
-            // main.rs flies today" cannot be allowed to depend on someone
-            // remembering to update a second copy.
-            pos_max_tilt_deg: PositionGains::default().max_tilt_rad / DEG2RAD,
-            mpc_cmd_bound_dps: 0.0,
-            // Read from the firmware's model rather than restated.
-            mpc_max_iter: MpcModel::FIRMWARE.max_iter,
-            alt: AltitudeGains { kp: 0.15, kd: 0.1, ki: 0.05 },
-            // main.rs flies QUAD_X.
-            geometry_mixer: false,
-        }
-    }
-}
-
 /// A commanded attitude step, for measuring TRACKING rather than only
 /// disturbance rejection.
 ///
@@ -303,7 +178,13 @@ impl AttitudeStep {
 #[derive(Debug, Clone, Copy)]
 pub struct HarnessCfg {
     pub rates: Rates,
-    pub plant: QuadParams,
+    /// The aircraft as it really is.
+    pub plant: Airframe,
+    /// The aircraft as the controllers believe it to be. Equal to `plant`
+    /// unless the run is about a wrong model.
+    pub model: Airframe,
+    /// Steady wind, world NED, m/s.
+    pub wind_ned: [f32; 3],
     pub total_s: f32,
     pub target_alt: f32,
     /// Spread the disturbances over this many ms; 0 = instantaneous poke.
@@ -459,10 +340,12 @@ pub struct HarnessCfg {
 }
 
 impl HarnessCfg {
-    pub fn firmware_rates(plant: QuadParams) -> Self {
+    pub fn firmware_rates(plant: Airframe) -> Self {
         Self {
             rates: Rates::FIRMWARE,
             plant,
+            model: plant,
+            wind_ned: [0.0; 3],
             total_s: 10.0,
             target_alt: 5.0,
             trace_every_step: false,
@@ -517,7 +400,7 @@ pub struct TracePoint {
 /// every run with `compensate_from_gps: false` would fly at 15 deg no
 /// matter what POS_TILT said: the tilt axis of the sweep would quietly
 /// stop varying tilt, and the uncompensated column of the table on
-/// `pos_max_tilt_deg` -- the column that MOTIVATED the gate -- could never
+/// `control::position::PositionGains::max_tilt_rad` -- the column that MOTIVATED the gate -- could never
 /// be measured again.
 ///
 /// So the sweep measures tilt, the gate's own behaviour is covered by unit
@@ -525,15 +408,15 @@ pub struct TracePoint {
 /// Note the consequence for reading that table: the high-tilt,
 /// no-compensation cell (45 deg crashing at 33 m/s) is a configuration the
 /// firmware can no longer enter. That is the whole point of the gate.
-fn tilt_gains(max_tilt_deg: f32, gated: bool) -> PositionGains {
-    let max_tilt_rad = max_tilt_deg * DEG2RAD;
+fn tilt_gains(gains: PositionGains, gated: bool) -> PositionGains {
+    let max_tilt_rad = gains.max_tilt_rad;
     // 15 deg explicitly, NOT PositionGains::default().max_tilt_rad_degraded
     // -- that now equals the ceiling, so reading it here would make
     // --tilt-gate silently do nothing and the flag would measure a
     // no-op. The firmware default is a decision; this is the candidate
     // being tested against it.
     let max_tilt_rad_degraded = if gated { 15.0 * DEG2RAD } else { max_tilt_rad };
-    PositionGains { max_tilt_rad, max_tilt_rad_degraded, ..PositionGains::default() }
+    PositionGains { max_tilt_rad_degraded, ..gains }
 }
 
 /// Fly one case and score it.
@@ -574,20 +457,14 @@ fn tilt_gains(max_tilt_deg: f32, gated: bool) -> PositionGains {
 /// the climb. Those rows now pass.
 pub fn run_case(
     h: &HarnessCfg,
-    tun: &Tunables,
+    tun: &Tuning,
     cfg: Degradation,
     seed: u64,
     mut trace: Option<&mut dyn FnMut(TracePoint)>,
 ) -> Metrics {
     let r = h.rates;
-    let hover_throttle = h.plant.hover_throttle();
-    // QUAD_X unless asked otherwise; see Tunables::geometry_mixer.
-    let mixer: Mixer<4> = if tun.geometry_mixer {
-        DEADCAT_7IN.mixer()
-    } else {
-        Mixer { mix: QUAD_X.mix }
-    };
     let mut sim = QuadSim::new_hovering(h.plant, h.target_alt);
+    sim.wind_ned = h.wind_ned;
     let upset = h.initial_attitude_deg != [0.0; 3] || h.initial_rates_dps != [0.0; 3];
     if h.initial_rates_dps != [0.0; 3] {
         sim.state.roll_rate = h.initial_rates_dps[0];
@@ -617,44 +494,18 @@ pub fn run_case(
     // Motors always come from `deg`; only the IMU path forks.
     let mut dual_imu = DualImu::new(h.dual_cfg, seed);
 
-    let mut alt_ctrl = AltitudeController::new(tun.alt, hover_throttle);
-    let mut current_thrust = hover_throttle;
-
-    // Discretise the MPC for the period it is actually solved at. The
-    // legacy preset previously solved a 10 ms model every 20 ms.
-    let mut mpc: AttitudeMpc = AttitudeMpc::with_model(MpcModel {
-        max_iter: tun.mpc_max_iter,
-        ..r.mpc_model()
-    });
-    if tun.mpc_cmd_bound_dps > 0.0 {
-        mpc.set_cmd_bound(tun.mpc_cmd_bound_dps * DEG2RAD);
+    let tuning = Tuning { position: tilt_gains(tun.position, h.pos_tilt_gate), ..*tun };
+    let mut outer = OuterLoop::new(&h.model, &tuning, r.outer_dt());
+    let mut inner = InnerLoop::new(&h.model, &tuning);
+    // For firmware_mode. The other paths pass their target to `hold`.
+    outer.nav.alt_target = h.target_alt;
+    if h.skip_rescue_levelling {
+        outer.nav.rescue_stage = crate::control::modes::RescueStage::Navigate;
     }
-    mpc.set_reference([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
     let mut ref_deg = [0.0f32; 2];
     let mut commanded = false;
-    // Runs at the outer rate, which is what main.rs does: pos_ctrl.update
-    // sits inside the MPC_PERIOD_US ticker, i.e. 100 Hz.
-    let mut pos_ctrl =
-        PositionController::new(tilt_gains(tun.pos_max_tilt_deg, h.pos_tilt_gate));
-    // Firmware mode logic, when driving it. Its own alt/pos controllers
-    // live inside, so the harness's are unused in that path.
-    let mut nav_state = h.firmware_mode.map(|_| {
-        let mut ns = NavState::new(
-            AltitudeController::new(tun.alt, hover_throttle),
-            PositionController::new(tilt_gains(tun.pos_max_tilt_deg, h.pos_tilt_gate)),
-            hover_throttle,
-        );
-        ns.alt_target = h.target_alt;
-        if h.skip_rescue_levelling {
-            ns.rescue_stage = crate::control::modes::RescueStage::Navigate;
-        }
-        ns
-    });
     let mut pos_sq = 0.0f64;
     let mut pos_max = 0.0f32;
-
-    let mut rate_pid =
-        RatePidController::new(tun.rate, tun.rate, tun.yaw, tun.limits);
 
     let mut gyro_lpf = if tun.gyro_fc_hz > 0.0 {
         [Biquad::new_lowpass_butterworth(tun.gyro_fc_hz, r.inner_hz()); 3]
@@ -851,7 +702,7 @@ pub fn run_case(
         if want != ref_deg || !commanded {
             commanded = true;
             ref_deg = want;
-            mpc.set_reference(
+            outer.attitude.set_reference(
                 [ref_deg[0] * DEG2RAD, ref_deg[1] * DEG2RAD, 0.0],
                 [0.0, 0.0, 0.0],
             );
@@ -884,96 +735,58 @@ pub fn run_case(
                     gps_fresh: true,
                     ..PosEstimate::default()
                 };
-                let out = nav_step(
-                    &NavInputs {
-                        mode,
-                        roll_input: 0.0,
-                        pitch_input: 0.0,
-                        yaw_input: 0.0,
-                        throttle_raw: 0.5,
-                        max_angle_deg: 30.0,
-                        yaw_rad: sim.state.yaw * DEG2RAD,
-                        roll_rad: angle[0] * DEG2RAD,
-                        pitch_rad: angle[1] * DEG2RAD,
-                        pos_est: Some(est),
-                        dt: dt_outer,
-                        hover_throttle,
-                        gps_accel_fresh,
-                    },
-                    nav_state.as_mut().unwrap(),
-                );
-                current_thrust = out.thrust;
+                let out = outer.navigate(&NavInputs {
+                    mode,
+                    roll_input: 0.0,
+                    pitch_input: 0.0,
+                    yaw_input: 0.0,
+                    throttle_raw: 0.5,
+                    max_angle_deg: 30.0,
+                    yaw_rad: sim.state.yaw * DEG2RAD,
+                    roll_rad: angle[0] * DEG2RAD,
+                    pitch_rad: angle[1] * DEG2RAD,
+                    pos_est: Some(est),
+                    dt: dt_outer,
+                    hover_throttle: outer.hover_throttle(),
+                    gps_accel_fresh,
+                });
                 ref_deg = [
                     out.desired_roll_rad * RAD2DEG,
                     out.desired_pitch_rad * RAD2DEG,
                 ];
-                mpc.set_reference(
-                    [out.desired_roll_rad, out.desired_pitch_rad, out.desired_yaw_rad],
-                    [0.0, 0.0, out.yaw_rate_dps * DEG2RAD],
-                );
             } else {
-            current_thrust = alt_ctrl.update(h.target_alt, alt, vz_up, dt_outer);
-
-            // Position PD -> tilt reference -> MPC. The firmware's own
-            // cascade, with the origin as the target.
-            if h.pos_hold {
-                // The gate, which in the firmware nav_step applies for us.
-                // This path drives the controller directly, so without
-                // this call the limit would sit at its construction value
-                // for the whole run -- which is the DEGRADED one, silently
-                // pinning every pos_hold run to the fallback.
-                pos_ctrl.set_compensation(gps_accel_fresh, dt_outer);
-                let out = pos_ctrl.update(
-                    [sim.state.x, sim.state.y],
-                    [sim.state.vx, sim.state.vy],
-                    [0.0, 0.0],
-                    sim.state.yaw * DEG2RAD,
-                );
-                ref_deg = [out.roll_rad * RAD2DEG, out.pitch_rad * RAD2DEG];
-                mpc.set_reference([out.roll_rad, out.pitch_rad, 0.0], [0.0, 0.0, 0.0]);
-            }
+                // Position hold targets the origin.
+                let tilt = outer.hold(&HoldInputs {
+                    altitude_target: h.target_alt,
+                    altitude_up: alt,
+                    vz_up,
+                    position: h.pos_hold.then(|| PositionHold {
+                        position_ne: [sim.state.x, sim.state.y],
+                        velocity_ne: [sim.state.vx, sim.state.vy],
+                        target_ne: [0.0, 0.0],
+                        yaw_rad: sim.state.yaw * DEG2RAD,
+                        yaw_target_rad: 0.0,
+                        gps_accel_fresh,
+                    }),
+                    dt: dt_outer,
+                });
+                if let Some(tilt) = tilt {
+                    ref_deg = [tilt[0] * RAD2DEG, tilt[1] * RAD2DEG];
+                }
             }
             trace_due = trace.is_some();
 
-            rate_sp_degs = match tun.attitude {
-                AttitudeMode::Mpc => {
-                    let angles_rad =
-                        [angle[0] * DEG2RAD, angle[1] * DEG2RAD, angle[2] * DEG2RAD];
-                    let rates_rad =
-                        [gyro[0] * DEG2RAD, gyro[1] * DEG2RAD, gyro[2] * DEG2RAD];
-                    let out = mpc.solve(angles_rad, rates_rad);
-                    [
-                        out.rate_setpoints_rads[0] * RAD2DEG,
-                        out.rate_setpoints_rads[1] * RAD2DEG,
-                        out.rate_setpoints_rads[2] * RAD2DEG,
-                    ]
-                }
-                AttitudeMode::AnglePid { kp, max_rate_dps } => {
-                    // Same reference and same feedback as the MPC gets, so
-                    // the only difference is the control law itself.
-                    let e = [
-                        ref_deg[0] - angle[0],
-                        ref_deg[1] - angle[1],
-                        0.0 - angle[2],
-                    ];
-                    [
-                        (kp * e[0]).clamp(-max_rate_dps, max_rate_dps),
-                        (kp * e[1]).clamp(-max_rate_dps, max_rate_dps),
-                        (kp * e[2]).clamp(-max_rate_dps, max_rate_dps),
-                    ]
-                }
-            };
+            rate_sp_degs = outer
+                .attitude
+                .solve(
+                    [angle[0] * DEG2RAD, angle[1] * DEG2RAD, angle[2] * DEG2RAD],
+                    [gyro[0] * DEG2RAD, gyro[1] * DEG2RAD, gyro[2] * DEG2RAD],
+                )
+                .rate_sp_dps;
         }
 
-        let pid_output = rate_pid.update(rate_sp_degs, gyro, r.dt);
-        let demand = ControlDemand {
-            thrust: current_thrust,
-            roll: pid_output[0],
-            pitch: pid_output[1],
-            yaw: pid_output[2],
-        };
-        let mixed = mixer.apply(&demand);
-        let motors = deg.motors(mixed.motors);
+        let cmd = inner.step(outer.thrust(), rate_sp_degs, gyro, r.dt);
+        let motors = deg.motors(cmd.motors);
 
         if trace_due {
             trace_due = false;
@@ -983,11 +796,11 @@ pub fn run_case(
                     t,
                     alt: -sim.state.z,
                     vz_up: -sim.state.vz,
-                    thrust_demand: current_thrust,
+                    thrust_demand: outer.thrust(),
                     motor_mean: msum / 4.0,
                     roll: sim.state.roll,
                     roll_rate: sim.state.roll_rate,
-                    pid_roll: pid_output[0],
+                    pid_roll: cmd.torque[0],
                     pitch: sim.state.pitch,
                     yaw: sim.state.yaw,
                     motor_min: motors.iter().cloned().fold(f32::INFINITY, f32::min),
@@ -1069,15 +882,57 @@ pub fn run_case(
 }
 
 #[cfg(test)]
-mod mpc_timestep_tests {
+mod tests {
     use super::*;
+    use crate::airframes::RACER_5IN;
+    use crate::control::mpc::MpcModel;
 
     /// The firmware preset gets the firmware's MPC model exactly; other
     /// presets get one discretised for their own outer period.
     #[test]
     fn rate_presets_get_matching_mpc_models() {
-        assert_eq!(Rates::FIRMWARE.mpc_model(), MpcModel::FIRMWARE);
-        let legacy = Rates::LEGACY.mpc_model();
+        let mpc = Tuning::BASE.mpc;
+        assert_eq!(mpc.model(Rates::FIRMWARE.outer_dt()), MpcModel::FIRMWARE);
+        let legacy = mpc.model(Rates::LEGACY.outer_dt());
         assert!((legacy.dt - 0.02).abs() < 1e-7, "legacy MPC dt {}", legacy.dt);
+    }
+
+    /// Plant and model are independent: a controller that believes the
+    /// aircraft is lighter than it is under-throttles and sags, and the
+    /// plant itself is unaffected by the belief.
+    #[test]
+    fn a_wrong_model_degrades_control_without_changing_the_plant() {
+        let mut tun = Tuning::BASE;
+        tun.pid.rate = crate::control::pid::PidGains { kp: 0.009, ki: 0.005, kd: 0.00015 };
+        let right = HarnessCfg { total_s: 4.0, ..HarnessCfg::firmware_rates(RACER_5IN) };
+        let wrong = HarnessCfg { model: Airframe { mass: 0.42, ..RACER_5IN }, ..right };
+        let a = run_case(&right, &tun, Degradation::none(), 1, None);
+        let b = run_case(&wrong, &tun, Degradation::none(), 1, None);
+        assert!(a.failed_at.is_none() && b.failed_at.is_none(), "{a:?} {b:?}");
+        assert!(b.alt_rms > 2.0 * a.alt_rms, "right {} wrong {}", a.alt_rms, b.alt_rms);
+    }
+
+    /// Any attitude option flies with any other slot unchanged.
+    #[test]
+    fn every_stack_combination_flies() {
+        use crate::control::stack::{AttitudeKind, InnerKind, Stack};
+        for attitude in [AttitudeKind::Mpc, AttitudeKind::AngleP] {
+            for inner in [InnerKind::Pid] {
+                let mut tun = Tuning { stack: Stack { attitude, inner }, ..Tuning::BASE };
+                tun.pid.rate = crate::control::pid::PidGains { kp: 0.009, ki: 0.005, kd: 0.00015 };
+                let h = HarnessCfg { total_s: 4.0, pos_hold: true, ..HarnessCfg::firmware_rates(RACER_5IN) };
+                let m = run_case(&h, &tun, Degradation::none(), 1, None);
+                assert!(m.failed_at.is_none() && m.att_rms < 5.0, "{:?}: {m:?}", tun.stack);
+            }
+        }
+    }
+
+    /// The real airframe flies in the sim on the gains fitted to it.
+    #[test]
+    fn deadcat_flies_on_its_fitted_tuning() {
+        use crate::airframes::{deadcat_7in::TUNING_GA_V2, DEADCAT_7IN};
+        let h = HarnessCfg { total_s: 6.0, pos_hold: true, ..HarnessCfg::firmware_rates(DEADCAT_7IN) };
+        let m = run_case(&h, &TUNING_GA_V2, Degradation::none(), 1, None);
+        assert!(m.failed_at.is_none() && m.att_rms < 2.0, "{m:?}");
     }
 }

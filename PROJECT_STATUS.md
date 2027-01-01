@@ -103,7 +103,7 @@ d`).
   - **Inner Loop (8 kHz)**: `control_loop` executes the rate PID and DShot output, fully synchronized to the MEKF gyro predicts without arbitrary timers.
 - **Motor plant**: props-on bench step capture 2026-09-12
   (`docs/plant-capture-2026-09-12.log`) gives a rotor-speed time constant
-  of 36 ms, now `QuadParams::motor_tau`. Spin-up is 1.27x slower than
+  of 36 ms, now `Airframe::motor_tau`. Spin-up is 1.27x slower than
   spin-down, and the front pair (M2, M4, about 40 ms) is slower than the
   rear pair (M1, M3, about 31 ms); the mixer assumes identical motors.
 
@@ -232,6 +232,20 @@ d`).
    seeds level, and the control loop starts; the fast-tier check
    `flight-bringup` (scripts/test-flight-bringup.*) asserts it. Timing in
    sim is not representative. Directions: docs/renode-sim-directions.md.
+
+7. **Airframe data and control stack separated (2027-01-01). Host-tested;
+   not bench-tested.** Airframe figures moved to `src/airframes/`, each
+   marked measured, datasheet or estimated. `main.rs`, `sim/harness.rs` and
+   `sim/est_eval.rs` now run one cascade, `control/stack.rs`, in place of
+   three copies. Sim plant and controller model are separate `Airframe`
+   values. Both committed sim baselines are unchanged.
+   Firmware behaviour changes: the mixer is derived from the deadcat
+   geometry instead of `QUAD_X` (rear motors carry more collective), and
+   hover throttle is derived (0.271) instead of the literal 0.294, which
+   came from the 5in figures. 0.271 rests on the 100 N datasheet thrust.
+   Gains are unchanged: still the ones item 3 reports as limit-cycling.
+   `airframes::deadcat_7in::TUNING_GA_V2` holds the fitted set; selecting
+   it is one line in `main.rs`.
 
 ## ****Alpha Complete 03-05-2026****
 
@@ -445,6 +459,8 @@ All host-tested (`cargo test --lib --no-default-features --target x86_64-unknown
 
 | Module           | File                     | Description                                                   |
 |------------------|--------------------------|---------------------------------------------------------------|
+| Control stack    | `control/stack.rs`       | Slots (attitude, inner), `Tuning`, and the one cascade firmware and sims share |
+| Airframes        | `airframe.rs`, `airframes/` | Physical figures with their sources; mixer and hover throttle derived |
 | Rate PID         | `control/pid.rs`         | 3-axis, derivative-on-measurement, D-term LPF, anti-windup   |
 | Attitude MPC     | `control/mpc.rs`         | 6-state roll/pitch/yaw+rates, tinympc ADMM, 100 Hz           |
 | Altitude hold    | `control/altitude.rs`    | PID + hover feedforward, anti-windup, gated on PosKF.ready   |

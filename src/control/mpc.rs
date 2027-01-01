@@ -140,7 +140,7 @@ const MAX_RATE_RAD: f32 = 400.0 * PI / 180.0;   // ±400°/s
 // command ≤15 °/s for typical disturbances and rates damped aggressively,
 // 40 °/s is enough hard-limit headroom to absorb transient overshoot
 // without the constraint itself becoming the operating point.
-const MAX_CMD_RAD: f32 = 40.0 * PI / 180.0;     // ±40°/s
+pub const MAX_CMD_RAD: f32 = 40.0 * PI / 180.0;     // ±40°/s
 
 // ---- Type aliases ----
 type MpcPolicy = FixedPolicy<f32, NX, NU>;

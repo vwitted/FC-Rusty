@@ -41,7 +41,8 @@ mod tests {
     use crate::attitude_mekf::{AttitudeMekf, MekfParams};
     use crate::control::mixer::{ControlDemand, QUAD_X};
     use crate::control::position::{PositionController, PositionGains};
-    use crate::sim::{MotorForces, QuadParams, QuadSim, QuadState};
+    use crate::airframes::RACER_5IN;
+    use crate::sim::{MotorForces, QuadSim, QuadState};
 
     const D2R: f32 = core::f32::consts::PI / 180.0;
 
@@ -77,7 +78,7 @@ mod tests {
     /// +roll must actually produce +roll in the rigid body.
     #[test]
     fn mixer_roll_pattern_produces_positive_roll_angle() {
-        let p = QuadParams::default();
+        let p = RACER_5IN;
         let mut sim = QuadSim::new(p, QuadState::hovering(50.0));
         let motors = QUAD_X.apply_no_airmode(&level_demand(0.2, 0.0, 0.0)).motors;
         for _ in 0..200 {
@@ -88,7 +89,7 @@ mod tests {
 
     #[test]
     fn mixer_pitch_pattern_produces_positive_pitch_angle() {
-        let p = QuadParams::default();
+        let p = RACER_5IN;
         let mut sim = QuadSim::new(p, QuadState::hovering(50.0));
         let motors = QUAD_X.apply_no_airmode(&level_demand(0.0, 0.2, 0.0)).motors;
         for _ in 0..200 {
@@ -102,7 +103,7 @@ mod tests {
     /// THE one that matters. Nose-up must move you BACKWARDS (south).
     #[test]
     fn nose_up_pitch_accelerates_south() {
-        let p = QuadParams::default();
+        let p = RACER_5IN;
         let hover = p.hover_throttle();
         let mut sim = QuadSim::new(p, QuadState::hovering(50.0));
         sim.set_attitude_deg(0.0, 20.0, 0.0); // nose up
@@ -114,7 +115,7 @@ mod tests {
 
     #[test]
     fn right_wing_down_roll_accelerates_east() {
-        let p = QuadParams::default();
+        let p = RACER_5IN;
         let hover = p.hover_throttle();
         let mut sim = QuadSim::new(p, QuadState::hovering(50.0));
         sim.set_attitude_deg(20.0, 0.0, 0.0); // right wing down
@@ -249,7 +250,7 @@ mod tests {
     /// reaction torque on the frame is clockwise seen from above.
     #[test]
     fn positive_yaw_demand_yaws_nose_right() {
-        let p = QuadParams::default();
+        let p = RACER_5IN;
         let mut sim = QuadSim::new(p, QuadState::hovering(50.0));
         let motors = QUAD_X.apply_no_airmode(&level_demand(0.0, 0.0, 0.2)).motors;
         // CCW pair up, CW pair down.

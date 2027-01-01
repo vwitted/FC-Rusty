@@ -37,9 +37,11 @@ use fc_rusty::imu_filter::ImuFilterParams;
 use fc_rusty::sim::degrade::{ChannelFault, Degradation};
 use fc_rusty::sim::dual_imu::{DualImuConfig, ImuFault};
 use fc_rusty::sim::harness::{
-    run_case, AttitudeMode, FailCause, HarnessCfg, Rates, Tunables,
+    run_case, FailCause, HarnessCfg, Rates,
 };
-use fc_rusty::sim::QuadParams;
+use fc_rusty::airframe::Airframe;
+use fc_rusty::airframes;
+use fc_rusty::control::stack::{AnglePTuning, AttitudeKind, Tuning};
 
 /// Flight length. TOTAL_S overrides it, which matters for the wind axis:
 /// the position PD's natural frequency is about sqrt(kp) = 0.9 rad/s, a ~7 s
@@ -67,22 +69,20 @@ const TARGET_ALT: f32 = 5.0;
 /// 0.009 baseline), which is exactly where a sqrt2 change is legible.
 const GYRO_FLOOR_DPS: f32 = 1.0;
 
+fn env_f32(name: &str) -> Option<f32> {
+    std::env::var(name).ok().and_then(|v| v.parse().ok())
+}
+
 /// Plant parameters, overridable for sensitivity checks.
 ///
-/// The default is still `QuadParams::default()`, the 5in racer, because
-/// the baseline is blessed against it. `PLANT=deadcat` selects the real
-/// measured airframe (`QuadParams::deadcat_7in`) instead. Everything
-/// below then overrides whichever base was chosen.
-///
-/// Only `motor_tau` is a measurement common to both (36.9 ms, corner at
-/// 4.3 Hz). It sets the loop's dominant phase lag; `max_thrust` sets loop
-/// gain, as its square root at the hover operating point.
-fn plant_params() -> QuadParams {
-    let mut p = match std::env::var("PLANT").as_deref() {
-        Ok("deadcat") => QuadParams::deadcat_7in(),
-        Ok("default") | Err(_) => QuadParams::default(),
-        Ok(other) => panic!("PLANT={other}: expected 'deadcat' or 'default'"),
-    };
+/// The default is the generic 5in racer the baseline is blessed against.
+/// `PLANT=<name>` selects another airframe from `src/airframes`; a prefix
+/// such as `deadcat` is enough. The PLANT_* variables then override it.
+fn plant_params() -> Airframe {
+    let name = std::env::var("PLANT").unwrap_or_else(|_| "default".into());
+    let mut p = airframes::find(&name).unwrap_or_else(|| {
+        panic!("PLANT={name}: expected one of {:?}", airframes::ALL.iter().map(|a| a.name).collect::<Vec<_>>())
+    });
     if let Some(v) = std::env::var("PLANT_TAU").ok().and_then(|v| v.parse().ok()) {
         p.motor_tau = v;
     }
@@ -101,13 +101,10 @@ fn plant_params() -> QuadParams {
     // positions. Use it to ask what the asymmetry is worth, not to vary
     // the real frame: it discards the deadcat entirely.
     if let Some(v) = std::env::var("PLANT_ARM").ok().and_then(|v| v.parse().ok()) {
-        p.motor_xy = QuadParams::symmetric_arms(v);
+        p.motor_xy = Airframe::symmetric_arms(v);
     }
     if let Some(v) = std::env::var("PLANT_INERTIA").ok().and_then(|v| v.parse().ok()) {
         p.inertia = [v, v, v * 2.0];
-    }
-    if let Some(v) = std::env::var("PLANT_WIND").ok().and_then(|v| v.parse().ok()) {
-        p.wind_ned = [v, 0.0, 0.0];
     }
     // Trap worth guarding: AltitudeController clamps to min_thrust = 0.1, so
     // once max_thrust is high enough that hover sits below that floor, the
@@ -120,7 +117,7 @@ fn plant_params() -> QuadParams {
     // hover COMMAND is now the square root of the thrust fraction, so 60 N
     // gives 0.31 where it used to give 0.098. The guard stays because the
     // failure it catches is silent, and it now reads the curve from
-    // QuadParams rather than restating it.
+    // Airframe rather than restating it.
     let hover = p.hover_throttle();
     assert!(
         hover > 0.12,
@@ -226,10 +223,19 @@ struct Agg {
 /// Assemble the exam (plant, rates, disturbance shaping, dual-IMU mapping)
 /// and the answers (firmware tunables, with the cutoff overridable for the
 /// diagnostic cutoff sweep).
-fn harness_cfg(cfg: &Degradation, r: Rates, dual: bool) -> (HarnessCfg, Tunables) {
+fn harness_cfg(cfg: &Degradation, r: Rates, dual: bool) -> (HarnessCfg, Tuning) {
+    let plant = plant_params();
     let h = HarnessCfg {
         rates: r,
-        plant: plant_params(),
+        plant,
+        // MODEL_MASS and MODEL_THRUST give the controllers a wrong idea of
+        // the aircraft while the plant stays as it is.
+        model: Airframe {
+            mass: env_f32("MODEL_MASS").unwrap_or(plant.mass),
+            max_thrust: env_f32("MODEL_THRUST").unwrap_or(plant.max_thrust),
+            ..plant
+        },
+        wind_ned: [env_f32("PLANT_WIND").unwrap_or(0.0), 0.0, 0.0],
         total_s: total_s(),
         target_alt: TARGET_ALT,
         trace_every_step: false,
@@ -262,8 +268,8 @@ fn harness_cfg(cfg: &Degradation, r: Rates, dual: bool) -> (HarnessCfg, Tunables
 
 /// The firmware's own values, with GYRO_LPF_HZ overriding the cutoff for
 /// diagnosis, and --nofilter removing the filter entirely.
-fn tunables() -> Tunables {
-    let mut t = Tunables::firmware();
+fn tunables() -> Tuning {
+    let mut t = Tuning::BASE;
     t.gyro_fc_hz = std::env::var("GYRO_LPF_HZ").ok().and_then(|v| v.parse().ok())
         .unwrap_or_else(|| ImuFilterParams::default().gyro_fc_hz);
     if std::env::args().any(|a| a == "--nofilter") {
@@ -277,23 +283,23 @@ fn tunables() -> Tunables {
     // without a knob there is no way to ask the sweep whether a given
     // symptom is the gains or something else.
     if let Some(v) = std::env::var("RATE_KP").ok().and_then(|v| v.parse().ok()) {
-        t.rate.kp = v;
+        t.pid.rate.kp = v;
     }
     if let Some(v) = std::env::var("RATE_KD").ok().and_then(|v| v.parse().ok()) {
-        t.rate.kd = v;
+        t.pid.rate.kd = v;
     }
     // The remaining gains ga_tune searches. Without these the sweep could
     // not reproduce a GA result: it could set kp and kd but silently keep
     // the firmware's ki and yaw gains, and report the mixture as if it
     // were the fitted genome.
     if let Some(v) = std::env::var("RATE_KI").ok().and_then(|v| v.parse().ok()) {
-        t.rate.ki = v;
+        t.pid.rate.ki = v;
     }
     if let Some(v) = std::env::var("YAW_KP").ok().and_then(|v| v.parse().ok()) {
-        t.yaw.kp = v;
+        t.pid.yaw.kp = v;
     }
     if let Some(v) = std::env::var("YAW_KI").ok().and_then(|v| v.parse().ok()) {
-        t.yaw.ki = v;
+        t.pid.yaw.ki = v;
     }
     // Altitude gains, in throttle per metre and per m/s. They were not
     // overridable, which hid a real effect when the plant's thrust changed:
@@ -303,41 +309,41 @@ fn tunables() -> Tunables {
     // together. Sweeping rate gains alone reports an altitude failure that
     // looks like an attitude problem.
     if let Some(v) = std::env::var("ALT_KP").ok().and_then(|v| v.parse().ok()) {
-        t.alt.kp = v;
+        t.altitude.kp = v;
     }
     if let Some(v) = std::env::var("ALT_KD").ok().and_then(|v| v.parse().ok()) {
-        t.alt.kd = v;
+        t.altitude.kd = v;
     }
     if let Some(v) = std::env::var("ALT_KI").ok().and_then(|v| v.parse().ok()) {
-        t.alt.ki = v;
+        t.altitude.ki = v;
     }
-    // GEOMETRY_MIXER=1 swaps QUAD_X for the geometry-derived matrix. Only
-    // meaningful with PLANT=deadcat: on a symmetric plant the two are the
-    // same matrix.
-    if std::env::var("GEOMETRY_MIXER").is_ok() {
-        t.geometry_mixer = true;
+    // FLAT_MIXER=1 flies QUAD_X instead of the airframe's own mix matrix.
+    // The two are the same matrix on a symmetric plant.
+    if std::env::var("FLAT_MIXER").is_ok() {
+        t.pid.geometry_mixer = false;
     }
     // D_LPF_MS overrides the D-term filter constant (PidLimits::d_lpf_tau_s,
     // 8 ms in the firmware). It is the other phase lag inside the rate loop,
     // and the 2026-09-12 traces showed the loop's limit-cycle frequency
     // tracking the GYRO filter closely, so this asks the same of the D one.
     if let Some(v) = std::env::var("D_LPF_MS").ok().and_then(|v| v.parse::<f32>().ok()) {
-        t.limits.d_lpf_tau_s = v * 1e-3;
+        t.pid.limits.d_lpf_tau_s = v * 1e-3;
     }
     // MPC_MAX_ITER overrides the MPC's per-solve iteration cap (10 in the
     // firmware), so the sweep can separate a controller's quality from the
     // solve budget it was given.
     if let Some(v) = std::env::var("MPC_MAX_ITER").ok().and_then(|v| v.parse().ok()) {
-        t.mpc_max_iter = v;
+        t.mpc.max_iter = v;
     }
-    if let Some(v) = std::env::var("POS_MAX_TILT_DEG").ok().and_then(|v| v.parse().ok()) {
-        t.pos_max_tilt_deg = v;
+    if let Some(v) = std::env::var("POS_MAX_TILT_DEG").ok().and_then(|v| v.parse::<f32>().ok()) {
+        t.position.max_tilt_rad = v.to_radians();
     }
-    if let Some(v) = std::env::var("MPC_CMD_DPS").ok().and_then(|v| v.parse().ok()) {
-        t.mpc_cmd_bound_dps = v;
+    if let Some(v) = std::env::var("MPC_CMD_DPS").ok().and_then(|v| v.parse::<f32>().ok()) {
+        t.mpc.cmd_bound = v.to_radians();
     }
     if std::env::args().any(|a| a == "--pid") {
-        t.attitude = AttitudeMode::AnglePid {
+        t.stack.attitude = AttitudeKind::AngleP;
+        t.angle_p = AnglePTuning {
             kp: std::env::var("ANGLE_KP").ok().and_then(|v| v.parse().ok())
                 .unwrap_or(6.0),
             max_rate_dps: std::env::var("ANGLE_MAX_DPS").ok()
@@ -707,7 +713,8 @@ fn main() {
             hu.total_s = 15.0;
             let mut tun = tunables();
             if pid {
-                tun.attitude = AttitudeMode::AnglePid { kp: 6.0, max_rate_dps: 40.0 };
+                tun.stack.attitude = AttitudeKind::AngleP;
+                tun.angle_p = AnglePTuning { kp: 6.0, max_rate_dps: 40.0 };
             }
             let m = run_case(&hu, &tun, Degradation::none(), 1, None);
             cells.push(match m.failed_at {
@@ -778,7 +785,7 @@ fn main() {
     if !csv { header("steady wind (m/s), position hold on", "wind"); }
     for &wind in &[0.0f32, 2.0, 5.0, 10.0, 14.0, 20.0, 25.0, 33.0] {
         let mut hw = harness_cfg(&Degradation::none(), rates, dual).0;
-        hw.plant.wind_ned = [wind, 0.0, 0.0];
+        hw.wind_ned = [wind, 0.0, 0.0];
         // The whole point of the axis: hold station against the wind.
         hw.pos_hold = true;
         let tun = tunables();

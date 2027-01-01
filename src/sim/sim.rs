@@ -2,7 +2,7 @@
 //
 // A 6DOF rigid body model of a quadcopter with first-order motor
 // dynamics. Rotor speed follows the motor command through a first-order
-// lag (QuadParams::motor_tau, measured at 36 ms) and thrust is
+// lag (Airframe::motor_tau, measured at 36 ms) and thrust is
 // proportional to its square, modelling ESC and motor/prop inertia.
 //
 // Quadratic aerodynamic drag on airspeed relative to the wind; no ground
@@ -23,189 +23,7 @@
 //   Roll = rotation about X, Pitch = about Y, Yaw = about Z
 //   Positive Z acceleration = downward (gravity is +9.81)
 
-/// Physical properties of the quadcopter.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct QuadParams {
-    /// Mass in kg
-    pub mass: f32,
-    /// Moments of inertia [Ixx, Iyy, Izz] in kg·m²
-    /// (assuming symmetric quad, Ixx ≈ Iyy)
-    pub inertia: [f32; 3],
-    /// Per-motor position relative to the CENTRE OF GRAVITY, metres, body
-    /// frame: `[x forward, y right]`. Motor order is the mixer's: M1
-    /// rear-right, M2 front-right, M3 rear-left, M4 front-left.
-    ///
-    /// Was a single `arm_length` until 2026-09-20, which forced every
-    /// frame to be a symmetric X. This airframe is a deadcat whose rear
-    /// motors are 200 mm apart and front pair 300 mm, and whose centre of
-    /// gravity is not at the motor centroid — so a symmetric plant could
-    /// not show the one effect that asymmetry actually causes, a pitching
-    /// moment from pure collective thrust.
-    pub motor_xy: [[f32; 2]; 4],
-    /// Maximum total thrust in Newtons (all 4 motors at 100%)
-    pub max_thrust: f32,
-    /// Torque-to-thrust ratio for yaw (motor reaction torque)
-    /// Typical value: ~0.01-0.02
-    pub yaw_torque_coeff: f32,
-    /// Motor time constant in seconds: first-order lag on rotor speed,
-    /// covering ESC response and motor/prop inertia.
-    ///
-    /// Measured on this airframe's motors and props, props on (bench
-    /// capture 2026-09-12, docs/plant-capture-2026-09-12.log): 36 ms mean
-    /// over 29 steps. Spin-up 40.8 ms, spin-down 32.1 ms; per motor
-    /// 29.6-41.5 ms, front pair slower than rear. The sim applies the one
-    /// mean value to every motor in both directions.
-    pub motor_tau: f32,
-    /// Quadratic drag coefficient, kg/m: accel = -(drag_k/mass)*|v_rel|*v_rel.
-    /// Lumps 0.5*rho*Cd*A into one isotropic number -- a real airframe
-    /// presents very different area forwards and downwards, so treat this as
-    /// an order-of-magnitude term, not a wind-tunnel figure. Sized so a
-    /// 0.6 kg quad terminals at about 30 m/s.
-    pub drag_k: f32,
-    /// Steady wind in world NED, m/s. Environment rather than airframe, but
-    /// it lives here so it rides along with the plant everywhere the plant
-    /// already goes. Wind reaches the aircraft ONLY through drag_k.
-    pub wind_ned: [f32; 3],
-}
-
-impl QuadParams {
-    /// Motor positions for a symmetric X frame of the given arm length:
-    /// every motor `l/sqrt(2)` forward or aft and the same left or right,
-    /// so its distance from the centre is `l` on both axes.
-    ///
-    /// The shape the sim assumed before it carried real geometry. Kept
-    /// for tests that want a frame with no asymmetry to confound them.
-    pub fn symmetric_arms(l: f32) -> [[f32; 2]; 4] {
-        [[-l, l], [l, l], [-l, -l], [l, -l]]
-    }
-
-    /// The real airframe: the 7" deadcat, measured 2026-09-20 and
-    /// recorded in `docs/motor_body_measurements.md`.
-    ///
-    /// NOT the default — see [`QuadParams::default`] for why, and for
-    /// what happens when it is swept in. Use it to study this airframe
-    /// specifically, and as the target once the cascade is retuned.
-    ///
-    /// Confidence varies sharply by field, and the sim is only as good as
-    /// its weakest one:
-    ///
-    ///  - `motor_xy` — SOLID. The separations are over-determined and
-    ///    agree to 6 mm, and the centre of gravity closes with them: it
-    ///    sits 30 mm AFT of the motor centroid. See
-    ///    [`crate::control::mixer::DEADCAT_7IN`]. That offset dominates
-    ///    the plant's behaviour — on four equal throttles it pitches the
-    ///    aircraft through 90 degrees in well under a second.
-    ///  - `mass` — measured, 750 g with a 6S1P pack.
-    ///  - `inertia` — COMPUTED, not measured: the four motors as point
-    ///    masses at 55 g each plus a uniform slab for everything else.
-    ///    Lands within 6% of the 5" guesses in `default()`, which is
-    ///    reassuring but is not independent evidence.
-    ///  - `max_thrust` — 25 N per motor from the DATASHEET, so 100 N
-    ///    total. TREAT WITH SUSPICION: 13.6:1 thrust-to-weight where a 7"
-    ///    build is usually 4-6:1. A datasheet figure is one motor on a
-    ///    stiff bench supply at full pack voltage; under four motors on a
-    ///    sagging 6S1P pack, thrust goes as roughly V^2 at fixed throttle,
-    ///    so 25.2 V falling to 21 V alone costs 31%.
-    ///
-    ///    Rate-loop gain scales as the SQUARE ROOT of this, not linearly:
-    ///    raising `max_thrust` lowers the hover command by the same root,
-    ///    and the two partly cancel. 20 N to 100 N is 5x the thrust but
-    ///    2.24x the thrust slope at hover. So a 4x error here is a 2x
-    ///    error in gain — bad, but not the catastrophe a linear reading
-    ///    suggests.
-    ///
-    ///    Hover throttle is the number that actually pins it, and it can
-    ///    be measured on a kitchen scale without flying: 27% means 100 N
-    ///    is right, 54% means about 25 N.
-    ///  - `motor_tau` — measured, 12 runs, 2026-09-14.
-    ///  - `drag_k` — still a guess, still isotropic, and still sized for
-    ///    0.6 kg rather than this airframe.
-    pub fn deadcat_7in() -> Self {
-        Self {
-            mass: 0.750,
-            inertia: [0.0040, 0.0035, 0.0076],
-            motor_xy: [
-                /* M1 RR */ [-0.08225, 0.100],
-                /* M2 FR */ [0.14225, 0.150],
-                /* M3 RL */ [-0.08225, -0.100],
-                /* M4 FL */ [0.14225, -0.150],
-            ],
-            max_thrust: 100.0, // 25 N per motor, as supplied; see above
-            yaw_torque_coeff: 0.015,
-            motor_tau: 0.0369,
-            drag_k: 0.0065,
-            wind_ned: [0.0; 3],
-        }
-    }
-
-    /// Thrust as a fraction of this motor's maximum, for a normalised
-    /// rotor speed.
-    ///
-    /// The single definition of the throttle-to-thrust curve. It was
-    /// implicit and linear in four separate places before, which is how
-    /// it came to be wrong in all of them at once.
-    pub fn thrust_frac(&self, rotor_speed: f32) -> f32 {
-        let s = rotor_speed.clamp(0.0, 1.0);
-        s * s
-    }
-
-    /// Normalised rotor speed -- i.e. the throttle command -- that holds
-    /// hover.
-    ///
-    /// The inverse of `thrust_frac` at the thrust-to-weight point. Note
-    /// this is NOT `mass * g / max_thrust` any more; that is the thrust
-    /// FRACTION, and the command is its square root. At the default
-    /// 3.4:1 thrust-to-weight the fraction is 0.294 and the command is
-    /// 0.542.
-    ///
-    /// Clamped: a plant that cannot lift itself would otherwise return a
-    /// speed above 1.0 and silently model a motor commanded past full.
-    pub fn hover_throttle(&self) -> f32 {
-        let frac = (self.mass * 9.81 / self.max_thrust).clamp(0.0, 1.0);
-        libm::sqrtf(frac)
-    }
-
-    /// Thrust-to-weight ratio. Reported by sweeps because it is the
-    /// number that actually characterises the airframe's authority.
-    pub fn thrust_to_weight(&self) -> f32 {
-        self.max_thrust / (self.mass * 9.81)
-    }
-}
-
-impl Default for QuadParams {
-    /// Defaults for a 5" racing quad (~600 g). NOT this airframe, which is
-    /// the 7" deadcat measured on 2026-09-20 — see [`QuadParams::deadcat_7in`].
-    ///
-    /// **Why the measurements did not simply replace these.** They cannot
-    /// be adopted without retuning the whole cascade first, and a plant
-    /// that no controller can fly is a worse baseline than a plant that
-    /// is merely the wrong airframe. Measured on 2026-09-20, sweeping the
-    /// real figures in:
-    ///
-    ///  - Every case in the sweep became a flyaway, all axes, all seeds.
-    ///  - The cause is `max_thrust`, not the frame: at the old 20 N the
-    ///    real geometry flies (attitude RMS 1.10 deg against 0.041), and
-    ///    at 100 N even a symmetric frame flies away.
-    ///  - Scaling the rate gains recovers attitude at about 0.2x
-    ///    (attitude RMS 0.415) but not altitude — hover throttle moves
-    ///    from 0.54 to 0.27, so the altitude and position loops are
-    ///    mistuned too (altitude RMS 13.6 m, airborne 40% of the time).
-    ///
-    /// So adopting them is a retuning project, gated on confirming the
-    /// thrust figure. See `docs/2026-09-12-sim-direction.md`.
-    fn default() -> Self {
-        Self {
-            mass: 0.6,
-            inertia: [0.004, 0.004, 0.008],
-            motor_xy: QuadParams::symmetric_arms(0.12),
-            max_thrust: 20.0, // ~3:1 thrust-to-weight ratio
-            yaw_torque_coeff: 0.015,
-            motor_tau: 0.036, // measured; see the field doc
-            drag_k: 0.0065,   // ~30 m/s terminal velocity at 0.6 kg
-            wind_ned: [0.0; 3],
-        }
-    }
-}
+use crate::airframe::Airframe;
 
 /// Full state of the quadcopter.
 ///
@@ -310,12 +128,16 @@ pub struct MotorForces {
 
 /// The physics simulation.
 pub struct QuadSim {
-    pub params: QuadParams,
+    /// The aircraft as it really is. Controllers hold their own `Airframe`.
+    pub airframe: Airframe,
+    /// Steady wind in world NED, m/s. Reaches the aircraft only through
+    /// `Airframe::drag_k`.
+    pub wind_ned: [f32; 3],
     pub state: QuadState,
     /// Actual motor output after ESC+motor lag (0.0–1.0 per motor).
     /// Commands are filtered through a first-order lag before producing thrust.
     /// Normalised rotor speed per motor, 0..=1. NOT thrust: thrust is
-    /// this squared (see `QuadParams::thrust_frac`). Lags the commanded
+    /// this squared (see `Airframe::thrust_frac`). Lags the commanded
     /// value with `motor_tau`.
     pub rotor_speed: [f32; 4],
     /// Kinematic acceleration in world NED frame [ax, ay, az] (m/s²).
@@ -325,7 +147,7 @@ pub struct QuadSim {
 }
 
 impl QuadSim {
-    pub fn new(params: QuadParams, initial_state: QuadState) -> Self {
+    pub fn new(airframe: Airframe, initial_state: QuadState) -> Self {
         // Sync the quaternion from whatever Euler angles the caller set, so
         // constructing a tilted initial state still works.
         let mut initial_state = initial_state;
@@ -333,7 +155,8 @@ impl QuadSim {
             initial_state.roll, initial_state.pitch, initial_state.yaw,
         );
         Self {
-            params,
+            airframe,
+            wind_ned: [0.0; 3],
             state: initial_state,
             rotor_speed: [0.0; 4],
             last_accel_world: [0.0, 0.0, 0.0],
@@ -342,12 +165,13 @@ impl QuadSim {
 
     /// Create a sim pre-initialised for hover: rotor speed already at the
     /// value that holds altitude, so the first step is an equilibrium.
-    pub fn new_hovering(params: QuadParams, altitude: f32) -> Self {
-        let hover = params.hover_throttle();
+    pub fn new_hovering(airframe: Airframe, altitude: f32) -> Self {
+        let hover = airframe.hover_throttle();
         Self {
             state: QuadState::hovering(altitude),
             rotor_speed: [hover; 4],
-            params,
+            airframe,
+            wind_ned: [0.0; 3],
             // In hover the net specific force in world NED is zero
             // (thrust exactly cancels gravity). Kinematic accel is 0,0,0.
             last_accel_world: [0.0, 0.0, 0.0],
@@ -379,7 +203,7 @@ impl QuadSim {
     /// Uses simple Euler integration — not great for large dt
     /// but fine for 200 Hz (dt = 0.005s).
     pub fn step(&mut self, motors: &MotorForces, dt: f32) {
-        let p = &self.params;
+        let p = &self.airframe;
 
         // ---- Motor dynamics: first-order lag on ROTOR SPEED ----
         //
@@ -450,10 +274,16 @@ impl QuadSim {
         // Yaw torque from motor reaction:
         //   CW motor → CCW reaction on frame (negative yaw)
         //   CCW motor → CW reaction on frame (positive yaw)
-        // CCW motors = M2 (FR) + M3 (RL); CW motors = M1 (RR) + M4 (FL)
-        let yaw_torque = ((thrust_per_motor[1] + thrust_per_motor[2])
-            - (thrust_per_motor[0] + thrust_per_motor[3]))
-            * p.yaw_torque_coeff;
+        let mut ccw = 0.0;
+        let mut cw = 0.0;
+        for i in 0..4 {
+            if p.spin_ccw[i] {
+                ccw += thrust_per_motor[i];
+            } else {
+                cw += thrust_per_motor[i];
+            }
+        }
+        let yaw_torque = (ccw - cw) * p.yaw_torque_coeff;
 
         // ---- Angular acceleration (body frame) ----
         //
@@ -500,9 +330,9 @@ impl QuadSim {
         // aircraft has no terminal velocity and wind has no effect at all --
         // wind acts on a quad only through this term.
         let rel = Vector3::new(
-            self.state.vx - p.wind_ned[0],
-            self.state.vy - p.wind_ned[1],
-            self.state.vz - p.wind_ned[2],
+            self.state.vx - self.wind_ned[0],
+            self.state.vy - self.wind_ned[1],
+            self.state.vz - self.wind_ned[2],
         );
         let speed = libm::sqrtf(rel.x * rel.x + rel.y * rel.y + rel.z * rel.z);
         let a_drag = rel * (-(p.drag_k / p.mass) * speed);
@@ -637,7 +467,8 @@ pub struct SimImu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::mixer::{ControlDemand, DEADCAT_7IN, QUAD_X};
+    use crate::airframes::{DEADCAT_7IN, RACER_5IN};
+    use crate::control::mixer::{ControlDemand, QUAD_X};
 
     /// The asymmetry is worth modelling: holding hover with QUAD_X's flat
     /// thrust column pitches this airframe, because four equal thrusts
@@ -647,7 +478,7 @@ mod tests {
     /// mixer's own moment arithmetic.
     #[test]
     fn flat_thrust_column_pitches_this_airframe() {
-        let p = QuadParams::deadcat_7in();
+        let p = DEADCAT_7IN;
         let hover = p.hover_throttle();
         let mut sim = QuadSim::new(p, QuadState::hovering(50.0));
         let motors = QUAD_X
@@ -677,7 +508,7 @@ mod tests {
     /// ...and the geometry-derived thrust column holds it level.
     #[test]
     fn derived_thrust_column_holds_the_deadcat_level() {
-        let p = QuadParams::deadcat_7in();
+        let p = DEADCAT_7IN;
         let hover = p.hover_throttle();
         let mut sim = QuadSim::new(p, QuadState::hovering(50.0));
         let motors = DEADCAT_7IN
@@ -711,9 +542,9 @@ mod tests {
     #[test]
     fn per_motor_torque_matches_the_closed_form_on_a_symmetric_frame() {
         let l = 0.12f32;
-        let p = QuadParams {
-            motor_xy: QuadParams::symmetric_arms(l),
-            ..QuadParams::default()
+        let p = Airframe {
+            motor_xy: Airframe::symmetric_arms(l),
+            ..RACER_5IN
         };
         // An asymmetric pattern, so roll and pitch are both non-zero.
         let motors = [0.30f32, 0.55, 0.70, 0.45];
@@ -751,8 +582,8 @@ mod tests {
     /// having quietly changed the symmetric case.
     #[test]
     fn a_symmetric_frame_needs_no_rebalance() {
-        let mut p = QuadParams::deadcat_7in();
-        p.motor_xy = QuadParams::symmetric_arms(0.12);
+        let mut p = DEADCAT_7IN;
+        p.motor_xy = Airframe::symmetric_arms(0.12);
         let hover = p.hover_throttle();
         let mut sim = QuadSim::new(p, QuadState::hovering(50.0));
         for _ in 0..500 {
@@ -766,7 +597,7 @@ mod tests {
     fn test_freefall() {
         // No motors, should fall under gravity
         let mut sim = QuadSim::new(
-            QuadParams::default(),
+            RACER_5IN,
             QuadState::hovering(10.0),
         );
 
@@ -788,7 +619,7 @@ mod tests {
         // At hover, total thrust = weight = mass * g
         // Per motor normalised = (mass * g) / max_thrust
         //
-        let params = QuadParams::default();
+        let params = RACER_5IN;
         let hover_throttle = params.hover_throttle();
 
         // Use new_hovering so motor state starts at hover throttle
@@ -813,7 +644,7 @@ mod tests {
     #[test]
     fn test_roll_from_differential_thrust() {
         let mut sim = QuadSim::new(
-            QuadParams::default(),
+            RACER_5IN,
             QuadState::hovering(10.0),
         );
 
@@ -853,7 +684,7 @@ mod tests {
         // Rotor speed lags the command with time constant motor_tau. The
         // step size derives from the parameter, so the test follows a
         // change to the measured value instead of restating it.
-        let params = QuadParams::default();
+        let params = RACER_5IN;
         let dt = params.motor_tau / 6.0; // six steps per time constant
         let mut sim = QuadSim::new(params, QuadState::hovering(10.0));
 
@@ -886,7 +717,7 @@ mod tests {
     #[test]
     fn test_ground_collision() {
         let mut sim = QuadSim::new(
-            QuadParams::default(),
+            RACER_5IN,
             QuadState::hovering(1.0), // only 1m up
         );
 
@@ -914,8 +745,8 @@ mod tests {
     /// plant is symmetric, so these are safe as they stand; if the
     /// default ever moves to `deadcat_7in`, they need a symmetric frame
     /// pinned here or they will all fail for that one unrelated reason.
-    fn hover_params() -> QuadParams {
-        QuadParams::default()
+    fn hover_params() -> Airframe {
+        RACER_5IN
     }
 
     /// Hover must still be an exact equilibrium. Drag is zero at zero
@@ -981,10 +812,10 @@ mod tests {
     /// wind must be pushed downwind. Zero drag would make wind a no-op.
     #[test]
     fn wind_pushes_a_hovering_quad_downwind() {
-        let mut p = hover_params();
-        p.wind_ned = [8.0, 0.0, 0.0];
+        let p = hover_params();
         let hover = p.hover_throttle();
         let mut sim = QuadSim::new_hovering(p, 20.0);
+        sim.wind_ned = [8.0, 0.0, 0.0];
         for _ in 0..2000 {
             sim.step(&MotorForces { motors: [hover; 4] }, 1.0 / 400.0);
         }

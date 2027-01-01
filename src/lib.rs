@@ -28,6 +28,11 @@ pub mod persist {
     pub mod record;
 }
 
+// Aircraft descriptions. The controllers and the simulator are handed one;
+// neither names a particular frame.
+pub mod airframe;
+pub mod airframes;
+
 pub mod control {
     pub mod altitude;
     pub mod arm_origin;
@@ -39,10 +44,11 @@ pub mod control {
     pub mod pid;
     pub mod mpc;
     pub mod position;
+    pub mod stack;
 }
 
 // Plant characterisation: the record format a capture writes, and the
-// fit that turns one into QuadParams. Both pure and host-tested; the
+// fit that turns one into Airframe figures. Both pure and host-tested; the
 // capture that produces the data lives in the motor-test firmware.
 pub mod blackbox;
 pub mod plant_capture;

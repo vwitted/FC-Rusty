@@ -32,7 +32,8 @@ use fc_rusty::control::pid::{PidGains, PidLimits, RatePidController};
 use fc_rusty::control::position::{PositionController, PositionGains};
 use fc_rusty::estimation::PosKf;
 use fc_rusty::sim::sensors::{BaroSim, GpsSim};
-use fc_rusty::sim::{MotorForces, QuadParams, QuadState, QuadSim};
+use fc_rusty::airframes::RACER_5IN;
+use fc_rusty::sim::{MotorForces, QuadState, QuadSim};
 
 use core::f32::consts::PI;
 use nalgebra::{Rotation3, Vector3};
@@ -50,7 +51,7 @@ fn wrap_angle(a: f32) -> f32 {
 }
 
 fn main() {
-    let params = QuadParams::default();
+    let params = RACER_5IN;
     let hover_throttle = params.hover_throttle();
 
     // ---- Start 20 m north, 10 m east of home, at 5 m altitude --------
@@ -80,7 +81,8 @@ fn main() {
     let mut sim = QuadSim {
         rotor_speed: [hover_throttle; 4],
         state: initial_state,
-        params,
+        airframe: params,
+        wind_ned: [0.0; 3],
         last_accel_world: [0.0; 3],
     };
 

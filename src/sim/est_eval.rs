@@ -46,19 +46,17 @@ use crate::attitude_mekf::{
 };
 use crate::accel_mirror::{AccelMirrorMonitor, MirrorParams};
 use crate::gps_latency::{AltitudeRate, GpsLatencyEstimator, LatencyParams, LatencyTracker, TICK_S};
-use crate::control::altitude::AltitudeController;
-use crate::control::mixer::{ControlDemand, Mixer, QUAD_X};
-use crate::control::mpc::{AttitudeMpc, MpcModel};
-use crate::control::pid::RatePidController;
-use crate::control::position::{PositionController, PositionGains};
 use crate::estimation::{gps_velocity_ned, range_to_vertical, PosKf, PosKfParams, RangeFuse, RangeFusionParams};
 use crate::gps_accel::GpsAccelEstimator;
 use crate::imu_filter::{Biquad, ImuFilterParams};
 use crate::sim::degrade::{Degradation, Degrader};
-use crate::sim::harness::{FailCause, Rates, Tunables, FLYAWAY_MARGIN_M};
+use crate::airframe::Airframe;
+use crate::airframes::RACER_5IN;
+use crate::control::stack::{HoldInputs, InnerLoop, OuterLoop, PositionHold, Tuning};
+use crate::sim::harness::{FailCause, Rates, FLYAWAY_MARGIN_M};
 use crate::sim::mag_sim::{MagSim, MagSimParams};
 use crate::sim::sensors::{BaroSim, GpsSim, NmeaAltitudeParams, RangeSim, RangeSimParams, Terrain, WindParams, WindSim};
-use crate::sim::{MotorForces, QuadParams, QuadSim};
+use crate::sim::{MotorForces, QuadSim};
 
 use core::f32::consts::PI;
 
@@ -229,7 +227,10 @@ impl EstParams {
 #[derive(Debug, Clone, Copy)]
 pub struct EstScenario {
     pub total_s: f32,
-    pub plant: QuadParams,
+    /// The aircraft flown, and the model the controllers hold.
+    pub plant: Airframe,
+    /// Steady wind, world NED, m/s.
+    pub wind_ned: [f32; 3],
     pub start_alt: f32,
     /// Altitude target schedule: (time s, target m). Before the first edge
     /// the target is `start_alt`.
@@ -290,7 +291,7 @@ pub struct EstScenario {
     /// value is an unanchored-heading error (relative boot heading). The
     /// yaw reference starts here too, so the aircraft does not turn.
     pub start_yaw_deg: f32,
-    /// Turbulence and gusts on top of `plant.wind_ned`. OFF: steady wind.
+    /// Turbulence and gusts on top of `wind_ned`. OFF: steady wind.
     pub wind: WindParams,
     /// GPS fix delivery delay, s (receiver solution plus transport).
     pub gps_latency_s: f32,
@@ -302,7 +303,8 @@ impl EstScenario {
     pub fn nominal() -> Self {
         Self {
             total_s: 20.0,
-            plant: QuadParams::default(),
+            plant: RACER_5IN,
+            wind_ned: [0.0; 3],
             start_alt: 5.0,
             alt_steps: [(f32::INFINITY, 0.0); MAX_ALT_STEPS],
             n_alt_steps: 0,
@@ -525,7 +527,7 @@ pub struct TraceRow {
 }
 
 /// Fly one seed of one scenario with the given estimator parameters.
-pub fn run(sc: &EstScenario, p: &EstParams, tun: &Tunables, seed: u64) -> EstRun {
+pub fn run(sc: &EstScenario, p: &EstParams, tun: &Tuning, seed: u64) -> EstRun {
     run_traced(sc, p, tun, seed, &mut |_| {})
 }
 
@@ -533,7 +535,7 @@ pub fn run(sc: &EstScenario, p: &EstParams, tun: &Tunables, seed: u64) -> EstRun
 pub fn run_traced(
     sc: &EstScenario,
     p: &EstParams,
-    tun: &Tunables,
+    tun: &Tuning,
     seed: u64,
     trace: &mut dyn FnMut(TraceRow),
 ) -> EstRun {
@@ -541,9 +543,9 @@ pub fn run_traced(
     let dt = r.dt;
     let dt_outer = dt * ACCEL_DECIMATION as f32;
     let hover = sc.plant.hover_throttle();
-    let mixer: Mixer<4> = Mixer { mix: QUAD_X.mix };
 
     let mut sim = QuadSim::new_hovering(sc.plant, sc.start_alt);
+    sim.wind_ned = sc.wind_ned;
     if sc.start_yaw_deg != 0.0 {
         sim.set_attitude_deg(0.0, 0.0, sc.start_yaw_deg);
     }
@@ -621,16 +623,8 @@ pub fn run_traced(
     let mut yaw_ref = sc.start_yaw_deg * DEG2RAD;
     let mut yaw_i = 0usize;
 
-    let mut alt_ctrl = AltitudeController::new(tun.alt, hover);
-    let mut pos_ctrl = PositionController::new(PositionGains {
-        max_tilt_rad: tun.pos_max_tilt_deg * DEG2RAD,
-        max_tilt_rad_degraded: PositionGains::default().max_tilt_rad_degraded,
-        ..PositionGains::default()
-    });
-    let mut mpc: AttitudeMpc = AttitudeMpc::with_model(MpcModel { max_iter: tun.mpc_max_iter, ..r.mpc_model() });
-    mpc.set_reference([0.0; 3], [0.0; 3]);
-    let mut rate_pid = RatePidController::new(tun.rate, tun.rate, tun.yaw, tun.limits);
-    let mut thrust = hover;
+    let mut outer_loop = OuterLoop::new(&sc.plant, tun, r.outer_dt());
+    let mut inner_loop = InnerLoop::new(&sc.plant, tun);
     let mut rate_sp = [0.0f32; 3];
 
     let mut alt_target = sc.start_alt;
@@ -651,7 +645,7 @@ pub fn run_traced(
         if sc.wind.enabled() {
             let w = wind.tick(dt, t);
             for i in 0..3 {
-                sim.params.wind_ned[i] = sc.plant.wind_ned[i] + w[i];
+                sim.wind_ned[i] = sc.wind_ned[i] + w[i];
             }
         }
 
@@ -978,7 +972,7 @@ pub fn run_traced(
                     att_edge = Edge::new(att_ref, to).or(att_edge);
                     att_ref = to;
                     att_i += 1;
-                    mpc.set_reference([att_ref[0] * DEG2RAD, att_ref[1] * DEG2RAD, 0.0], [0.0; 3]);
+                    outer_loop.attitude.set_reference([att_ref[0] * DEG2RAD, att_ref[1] * DEG2RAD, 0.0], [0.0; 3]);
                 }
             }
 
@@ -986,7 +980,7 @@ pub fn run_traced(
                 yaw_ref = sc.yaw_steps[yaw_i].1 * DEG2RAD;
                 yaw_i += 1;
                 if !sc.pos_hold {
-                    mpc.set_reference([att_ref[0] * DEG2RAD, att_ref[1] * DEG2RAD, yaw_ref], [0.0; 3]);
+                    outer_loop.attitude.set_reference([att_ref[0] * DEG2RAD, att_ref[1] * DEG2RAD, yaw_ref], [0.0; 3]);
                 }
             }
 
@@ -1010,25 +1004,29 @@ pub fn run_traced(
                     [gyro_corr[0] * DEG2RAD, gyro_corr[1] * DEG2RAD, gyro_corr[2] * DEG2RAD],
                 )
             };
-            thrust = alt_ctrl.update(alt_target, alt_up, vz_up, dt_outer);
-            if sc.pos_hold {
-                pos_ctrl.set_compensation(gps_accel.is_fresh(), dt_outer);
-                let po = pos_ctrl.update(pos, vel, track_target(sc, t), e[2]);
-                att_ref = [po.roll_rad * RAD2DEG, po.pitch_rad * RAD2DEG];
-                mpc.set_reference([po.roll_rad, po.pitch_rad, yaw_ref], [0.0; 3]);
+            let tilt = outer_loop.hold(&HoldInputs {
+                altitude_target: alt_target,
+                altitude_up: alt_up,
+                vz_up,
+                position: sc.pos_hold.then(|| PositionHold {
+                    position_ne: pos,
+                    velocity_ne: vel,
+                    target_ne: track_target(sc, t),
+                    yaw_rad: e[2],
+                    yaw_target_rad: yaw_ref,
+                    gps_accel_fresh: gps_accel.is_fresh(),
+                }),
+                dt: dt_outer,
+            });
+            if let Some(tilt) = tilt {
+                att_ref = [tilt[0] * RAD2DEG, tilt[1] * RAD2DEG];
             }
-            let mo = mpc.solve(e, rates);
-            rate_sp = [
-                mo.rate_setpoints_rads[0] * RAD2DEG,
-                mo.rate_setpoints_rads[1] * RAD2DEG,
-                mo.rate_setpoints_rads[2] * RAD2DEG,
-            ];
+            rate_sp = outer_loop.attitude.solve(e, rates).rate_sp_dps;
         }
 
         let pid_gyro = if sc.control_on_truth { truth.gyro } else { gyro_corr };
-        let pid = rate_pid.update(rate_sp, pid_gyro, dt);
-        let mixed = mixer.apply(&ControlDemand { thrust, roll: pid[0], pitch: pid[1], yaw: pid[2] });
-        let motors = deg.motors(mixed.motors);
+        let cmd = inner_loop.step(outer_loop.thrust(), rate_sp, pid_gyro, dt);
+        let motors = deg.motors(cmd.motors);
         motor_mean = (motors[0] + motors[1] + motors[2] + motors[3]) * 0.25;
         if motors.iter().any(|&m| m <= 0.001 || m >= 0.999) {
             out.rail_steps += 1;
@@ -1192,6 +1190,8 @@ fn track_target(sc: &EstScenario, t: f32) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::pid::PidGains;
+    use crate::control::stack::PidTuning;
 
     /// A clean, calm hover with perfect sensors must be estimated almost
     /// exactly and must not fail. If this breaks, the loop is wrong, not
@@ -1206,7 +1206,7 @@ mod tests {
         sc.gps_sigma_vel_v = 0.0;
         sc.baro_sigma = 0.0;
         sc.baro_drift_sigma = 0.0;
-        let r = run(&sc, &EstParams::firmware(), &Tunables::firmware(), 1);
+        let r = run(&sc, &EstParams::firmware(), &Tuning::BASE, 1);
         assert!(r.failed.is_none(), "{:?}", r.failed);
         let tilt = libm::sqrt(r.tilt_sq / r.samples as f64);
         let alt = libm::sqrt(r.alt_sq / r.samples as f64);
@@ -1215,9 +1215,9 @@ mod tests {
     }
 
     /// The GA-fitted rate gains every scenario file declares.
-    fn ga() -> Tunables {
-        let f = Tunables::firmware();
-        Tunables { rate: crate::control::pid::PidGains { kp: 0.009, kd: 0.00015, ..f.rate }, ..f }
+    fn ga() -> Tuning {
+        let f = Tuning::BASE;
+        Tuning { pid: PidTuning { rate: PidGains { kp: 0.009, kd: 0.00015, ..f.pid.rate }, ..f.pid }, ..f }
     }
 
     fn yaw_rmse(r: &EstRun) -> f64 {
@@ -1257,7 +1257,7 @@ mod tests {
     fn control_on_truth_decouples_the_trajectory_from_the_estimator() {
         let mut sc = EstScenario::nominal();
         sc.total_s = 8.0;
-        sc.plant.wind_ned = [6.0, 2.0, 0.0];
+        sc.wind_ned = [6.0, 2.0, 0.0];
         sc.deg.gyro.sigma = 1.0;
         sc.deg.accel.sigma = 0.5;
         sc.est_gyro_sign = [-1.0, 1.0, 1.0];

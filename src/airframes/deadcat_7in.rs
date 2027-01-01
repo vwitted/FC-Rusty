@@ -1,0 +1,70 @@
+//! The 7-inch deadcat this firmware is being developed on.
+//!
+//! Measurements: `docs/motor_body_measurements.md` (2026-09-20) and
+//! `logs/plant_capture/plant-fit_20260914-075800.log`.
+
+use crate::airframe::{Airframe, Source, Sources};
+use crate::control::pid::{PidGains, PidLimits};
+use crate::control::stack::{PidTuning, Tuning};
+
+pub const AIRFRAME: Airframe = Airframe {
+    name: "deadcat_7in",
+    // With a 6S1P pack; 600 g without. Predates the rangefinder.
+    mass: 0.750,
+    // The four motors as 55 g point masses plus a uniform slab for the
+    // rest. A swing test would replace this.
+    inertia: [0.0040, 0.0035, 0.0076],
+    // Rear pair 200 mm apart, front pair 300 mm, sides 230 mm. The
+    // separations are over-determined and agree: they predict a 336 mm
+    // diagonal against 330 mm measured. They fix the lateral half-spans at
+    // 100/150 mm and the longitudinal span at 224.5 mm.
+    //
+    // The centre of gravity is 30 mm aft of the motor centroid, from the
+    // 100 mm rear / 160 mm front split along the centre line. Those two are
+    // taken to the motors' outer edges: together they exceed the axis span
+    // by one motor diameter, and the offset is half their difference, which
+    // does not depend on the reference.
+    motor_xy: [
+        /* M1 RR */ [-0.08225, 0.100],
+        /* M2 FR */ [0.14225, 0.150],
+        /* M3 RL */ [-0.08225, -0.100],
+        /* M4 FL */ [0.14225, -0.150],
+    ],
+    spin_ccw: Airframe::PROPS_IN,
+    // 25 N per motor from the datasheet: one motor on a stiff supply. That
+    // is 13.6:1 thrust-to-weight, where a 7-inch build is usually 4-6:1.
+    // Rate-loop gain goes as the square root of this. A kitchen-scale test
+    // settles it: hover at 27 % throttle means 100 N, 54 % means 25 N.
+    max_thrust: 100.0,
+    yaw_torque_coeff: 0.015,
+    // Mean of 272 steps. Per motor: M1 31.8, M2 42.1, M3 30.4, M4 42.3 ms;
+    // spin-up is 1.23x slower than spin-down.
+    motor_tau: 0.0369,
+    // Carried over from the 5-inch figure; not sized for this frame.
+    drag_k: 0.0065,
+    pole_pairs: 7,
+    sources: Sources {
+        mass: Source::Measured,
+        inertia: Source::Estimated,
+        geometry: Source::Measured,
+        max_thrust: Source::Datasheet,
+        yaw_torque_coeff: Source::Estimated,
+        motor_tau: Source::Measured,
+        drag_k: Source::Estimated,
+        pole_pairs: Source::Estimated,
+    },
+};
+
+/// Gains fitted to this plant by `ga_tune` on 2026-09-20 ("GA v2"), with
+/// `rate_ki` and the D filter refined by hand against the sweep. Assumes
+/// 100 N. Not flown. Record: docs/2026-09-12-sim-direction.md.
+pub const TUNING_GA_V2: Tuning = Tuning {
+    gyro_fc_hz: 100.89,
+    pid: PidTuning {
+        rate: PidGains { kp: 0.002339, ki: 0.01, kd: 0.000028 },
+        yaw: PidGains { kp: 0.004283, ki: 0.000353, kd: 0.0 },
+        limits: PidLimits { integral_max: 0.3, output_max: 0.5, d_lpf_tau_s: 0.004 },
+        geometry_mixer: true,
+    },
+    ..Tuning::BASE
+};

@@ -24,6 +24,18 @@ cargo run --release --example sim_sweep    --no-default-features --target $TRIPL
 # is the right tool for degradation statistics. See src/sim/degrade.rs.
 ```
 
+## Choosing the airframe and controllers (sim_sweep, ga_tune)
+```
+PLANT=deadcat            airframe from src/airframes, by name or prefix
+PLANT_MASS, PLANT_THRUST, PLANT_INERTIA, PLANT_ARM, PLANT_TAU, PLANT_WIND
+                         change the real aircraft (controllers told too)
+MODEL_MASS, MODEL_THRUST change only what the controllers believe
+FLAT_MIXER=1             QUAD_X instead of the airframe's own mix matrix
+--pid                    angle-P in the attitude slot instead of the MPC
+```
+ga_tune reads PLANT, PLANT_THRUST, PLANT_INERTIA and FLAT_MIXER. A sim-eval
+scenario selects with `airframe = "<name>"`.
+
 ## Estimator evaluation (sim-eval)
 ```
 cargo sim-eval sim/scenarios/nominal_hover.toml     # one scenario -> one JSON object

@@ -15,7 +15,7 @@
 //! # The domain the fit runs in
 //!
 //! `QuadSim` lags ROTOR SPEED with `motor_tau` and squares it for thrust
-//! (`QuadParams::thrust_frac`). So `motor_tau` is the motor's own
+//! (`Airframe::thrust_frac`). So `motor_tau` is the motor's own
 //! mechanical time constant and `tau_omega_s` below is exactly it: one
 //! number, applied by the sim in both directions.
 //!
@@ -58,7 +58,7 @@ pub struct StepFit {
     /// down, because thrust is not first-order. See the module docs.
     pub tau_thrust_s: f32,
     /// Time constant of rotational speed, seconds. THIS is
-    /// `QuadParams::motor_tau` -- the sim lags rotor speed and squares
+    /// `Airframe::motor_tau` -- the sim lags rotor speed and squares
     /// it, so this is the physical constant it wants.
     pub tau_omega_s: f32,
     /// Steady eRPM before and after the step.
@@ -359,7 +359,7 @@ pub fn summarise_by(
     Some(TauSummary { mean_s: sum / n as f32, min_s: min, max_s: max, n })
 }
 
-/// The value to put in `QuadParams::motor_tau`: the rotor-speed time
+/// The value to put in `Airframe::motor_tau`: the rotor-speed time
 /// constant, over steps in both directions.
 ///
 /// Both directions because the sim applies one constant to both. The
@@ -602,7 +602,7 @@ mod tests {
 
     #[test]
     fn the_recommended_tau_is_the_rotor_speed_one_over_both_directions() {
-        // summarise() feeds QuadParams::motor_tau, and the sim lags rotor
+        // summarise() feeds Airframe::motor_tau, and the sim lags rotor
         // speed. Returning a thrust constant here would put a
         // direction-dependent number into a field that has to be one
         // value.

@@ -54,6 +54,19 @@ fc-firmware/
 │       └── vehicle.rs        # Vehicle geometry (mixer matrix, mass, etc.)
 ```
 
+## Airframe and control stack (2027-01-01)
+
+- `Airframe` (`src/airframe.rs`): physical facts of one aircraft. Instances
+  in `src/airframes/`. Derived quantities are methods.
+- `Tuning` (`src/control/stack.rs`): which controller fills each slot, and
+  settings for all of them. Belongs to one airframe and one combination.
+- `OuterLoop` (100 Hz, `navigation_task`): mode logic, altitude and position
+  hold, attitude slot (MPC or angle-P). Outputs thrust and rate setpoints.
+- `InnerLoop` (8 kHz, `control_loop`): inner slot (PID and mixer). Outputs
+  motor commands.
+
+`sim/harness.rs` and `sim/est_eval.rs` run the same two types.
+
 ## Task Model (Embassy)
 
 Each major subsystem runs as an independent async task. Tasks communicate

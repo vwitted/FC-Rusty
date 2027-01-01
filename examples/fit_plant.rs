@@ -17,7 +17,7 @@
 
 use fc_rusty::plant_fit::{find_steps, fit_step, summarise, summarise_by, Dir, Step, StepFit};
 use fc_rusty::plant_log::{parse_csv_line, PlantSample};
-use fc_rusty::sim::QuadParams;
+use fc_rusty::airframes::RACER_5IN;
 
 /// Residual above which a step's fit is not trusted. See
 /// `plant_fit::summarise`.
@@ -212,8 +212,8 @@ fn main() {
                 s.n
             );
             println!(
-                "  sim default is {} s — see QuadParams::motor_tau",
-                QuadParams::default().motor_tau
+                "  sim default is {} s — see Airframe::motor_tau",
+                RACER_5IN.motor_tau
             );
             if let (Some(u), Some(d)) = (
                 summarise_by(&all_fits, MAX_RESIDUAL, Dir::Up, |f| f.tau_omega_s),

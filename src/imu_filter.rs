@@ -174,20 +174,24 @@ pub struct ImuFilterParams {
     pub fs_hz: f32,
 }
 
+impl ImuFilterParams {
+    pub const DEFAULT: ImuFilterParams = ImuFilterParams {
+        // 150 Hz gives <10° phase lag at 30 Hz (top of quad
+        // attitude bandwidth) while cutting most prop / motor
+        // harmonics above ~kHz.
+        gyro_fc_hz: 150.0,
+        // 25 Hz: half the 50 Hz Nyquist of the 100 Hz accel
+        // decimation. 2nd-order Butterworth gives ~ −12 dB at
+        // 50 Hz from there. Higher cutoffs lose anti-alias
+        // headroom quickly (30 Hz → −9 dB only).
+        accel_fc_hz: 25.0,
+        fs_hz: 8_000.0,
+    };
+}
+
 impl Default for ImuFilterParams {
     fn default() -> Self {
-        Self {
-            // 150 Hz gives <10° phase lag at 30 Hz (top of quad
-            // attitude bandwidth) while cutting most prop / motor
-            // harmonics above ~kHz.
-            gyro_fc_hz: 150.0,
-            // 25 Hz: half the 50 Hz Nyquist of the 100 Hz accel
-            // decimation. 2nd-order Butterworth gives ~ −12 dB at
-            // 50 Hz from there. Higher cutoffs lose anti-alias
-            // headroom quickly (30 Hz → −9 dB only).
-            accel_fc_hz: 25.0,
-            fs_hz: 8_000.0,
-        }
+        Self::DEFAULT
     }
 }
 

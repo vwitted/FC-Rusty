@@ -93,8 +93,11 @@ mod control {
     pub mod mpc;
     pub mod pid;
     pub mod position;
+    pub mod stack;
 }
 mod accel_mirror;
+mod airframe;
+mod airframes;
 mod attitude_mekf;
 mod estimation;
 mod gps_accel;
@@ -137,16 +140,15 @@ mod persist {
 
 use attitude_mekf::{AttitudeMekf, G_MPS2, MekfParams};
 use imu_filter::{ImuFilter, ImuFilterParams};
-use control::altitude::{AltitudeController, AltitudeGains};
 use control::arming::{ArmState, ArmingStateMachine};
 use control::arm_origin::ArmOriginSync;
 use control::cal_led::{led_on, CalLed};
 use control::mag_cal::{CalCommand, MagCalibrator, DECLINATION_DEG};
-use control::mixer::{AirmodeGate, ControlDemand, QUAD_X};
-use control::modes::{CogGate, EntryState, FlightMode, ModeSelect, NavEvent, NavInputs, NavState, PosEstimate};
-use control::mpc::{AttitudeMpc, MPC_DT, MPC_PERIOD_US};
-use control::pid::{PidGains, PidLimits, RatePidController};
-use control::position::{PositionController, PositionGains};
+use airframe::{Airframe, Source};
+use control::mixer::AirmodeGate;
+use control::modes::{CogGate, EntryState, FlightMode, ModeSelect, NavEvent, NavInputs, PosEstimate};
+use control::mpc::{MPC_DT, MPC_PERIOD_US};
+use control::stack::{InnerLoop, OuterLoop, Tuning};
 use drivers::baro::{self, BaroSample};
 use drivers::crsf::RcChannels;
 use drivers::dshot_bb_decode::BbTelemetry;
@@ -167,6 +169,18 @@ use estimation::{
     geodetic_to_local_ned, gps_velocity_ned, range_to_vertical, PosKf, PosKfParams, RangeFuse,
     RangeFusionParams,
 };
+
+// ---- Airframe ----
+// The only place the firmware names an aircraft. To fly another, add a file
+// to src/airframes and point these at it.
+
+/// The aircraft this build flies.
+const FLIGHT_AIRFRAME: Airframe = airframes::DEADCAT_7IN;
+/// Its controllers and gains.
+const FLIGHT_TUNING: Tuning = Tuning::BASE;
+
+const FLIGHT_IMU_FILTER: ImuFilterParams =
+    ImuFilterParams { gyro_fc_hz: FLIGHT_TUNING.gyro_fc_hz, ..ImuFilterParams::DEFAULT };
 
 // ---- Flight modes ----
 
@@ -565,6 +579,26 @@ async fn main(spawner: Spawner) {
         ),
         None => defmt::info!("persist: no stored GPS latency"),
     }
+
+    // ---- Airframe ----
+    // Refuse to go further with a description the controllers cannot fly;
+    // DShot has not started. Then name the figures that are not
+    // measurements, so a bench log records what the gains rest on.
+    if let Err(e) = FLIGHT_AIRFRAME.validate() {
+        defmt::panic!("airframe {}: {}", FLIGHT_AIRFRAME.name, e);
+    }
+    defmt::info!(
+        "airframe {}: {=f32} kg, hover throttle {=f32}",
+        FLIGHT_AIRFRAME.name,
+        FLIGHT_AIRFRAME.mass,
+        FLIGHT_AIRFRAME.hover_throttle(),
+    );
+    for (figure, source) in FLIGHT_AIRFRAME.sources.entries() {
+        if source != Source::Measured {
+            defmt::info!("airframe: {} is not measured ({})", figure, source);
+        }
+    }
+
     // ---- Blackbox dump ----
     // Before anything else is spawned. The dump writes tens of thousands
     // of lines, far faster than 115200 baud drains them, so the logger's
@@ -1695,7 +1729,7 @@ async fn dual_icm_read_task(
     // Defaults are 150 Hz gyro / 25 Hz accel — see `imu_filter.rs` for
     // the design notes. Primed lazily on the first successful sample
     // so the consumer doesn't see a startup ramp from zero.
-    let mut filter = ImuFilter::new(ImuFilterParams::default());
+    let mut filter = ImuFilter::new(FLIGHT_IMU_FILTER);
     let mut filter_primed = false;
 
     loop {
@@ -1809,7 +1843,7 @@ async fn single_icm_read_task(
 
     let mut ticker = Ticker::every(Duration::from_micros(125));
     // Same software LPF as the dual-IMU path; primed lazily.
-    let mut filter = ImuFilter::new(ImuFilterParams::default());
+    let mut filter = ImuFilter::new(FLIGHT_IMU_FILTER);
     let mut filter_primed = false;
 
     loop {
@@ -3377,27 +3411,10 @@ async fn navigation_task() {
     // only needs `require_altitude_ref = false` if neither baro nor
     // GPS hardware is present.
 
-    // ---- MPC attitude outer loop (100 Hz) ----
-    let mut mpc = AttitudeMpc::new();
-
-    // ---- Altitude hold (100 Hz) ----
-    let hover_throttle: f32 = 0.294; // tune per aircraft: mass*g / max_thrust
-    let alt_gains = AltitudeGains {
-        kp: 0.15,
-        kd: 0.1,
-        ki: 0.05,
-    };
-    // ---- Mode logic state (control::modes) ----
-    // alt/pos targets, the rescue ladder's flags, the last thrust command
-    // and both controllers live together in NavState, because nav_step
-    // threads them and they must not drift apart.
-    let mut nav = NavState::new(
-        AltitudeController::new(alt_gains, hover_throttle),
-        PositionController::new(PositionGains::default()),
-        hover_throttle,
-    );
-
-
+    // ---- Trajectory and attitude loops (100 Hz) ----
+    // Mode logic, altitude and position hold, and the attitude controller
+    // selected by FLIGHT_TUNING.
+    let mut outer = OuterLoop::new(&FLIGHT_AIRFRAME, &FLIGHT_TUNING, MPC_DT);
 
     // ---- Sensor state ----
     let mut last_rc = RcChannels {
@@ -3407,7 +3424,6 @@ async fn navigation_task() {
     let mut last_gps = GpsData::new();
     let mut last_pos_est: Option<PosEstimate> = None;
     let mut imu_last_seen = Instant::now();
-    let mut control_demand = ControlDemand::default();
     let mut last_armed = false;
 
     // ---- Flight mode state ----
@@ -3451,9 +3467,9 @@ async fn navigation_task() {
     // a pathological first-call spike.
     {
         let warmup_start = cortex_m::peripheral::DWT::cycle_count();
-        mpc.set_reference([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
-        let _ = mpc.solve([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
-        mpc.reset();
+        outer.attitude.set_reference([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+        let _ = outer.attitude.solve([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+        outer.reset();
         let warmup_us = dwt_elapsed_us(warmup_start);
         defmt::info!("MPC warm-up solve completed in {}us", warmup_us);
     }
@@ -3623,7 +3639,7 @@ async fn navigation_task() {
             last_pos_est,
             reoriginated,
             &mut entry,
-            &mut nav,
+            &mut outer.nav,
         );
 
         // ---- 4. Control computation ----
@@ -3659,7 +3675,7 @@ async fn navigation_task() {
                 // The logic itself lives in control::modes::nav_step, so it
                 // can be tested. This block used to hold it inline, which is
                 // the only reason it was unreachable from any test.
-                let nav_out = control::modes::nav_step(
+                let nav_out = outer.navigate(
                     &NavInputs {
                         mode: flight_mode,
                         roll_input,
@@ -3672,11 +3688,10 @@ async fn navigation_task() {
                         pitch_rad: angles_rad[1],
                         pos_est: last_pos_est,
                         dt: dt_outer,
-                        hover_throttle,
+                        hover_throttle: outer.hover_throttle(),
                         gps_accel_fresh: GPS_ACCEL_FRESH
                             .load(core::sync::atomic::Ordering::Relaxed),
                     },
-                    &mut nav,
                 );
                 if let Some(ev) = nav_out.event {
                     match ev {
@@ -3709,48 +3724,30 @@ async fn navigation_task() {
                 if nav_out.disarm {
                     arming.force_disarm();
                 }
-                let desired_roll_rad = nav_out.desired_roll_rad;
-                let desired_pitch_rad = nav_out.desired_pitch_rad;
-                let desired_yaw_rad = nav_out.desired_yaw_rad;
-                let yaw_rate_dps = nav_out.yaw_rate_dps;
-
-                // ---- MPC solve (all modes) ----
-                mpc.set_reference(
-                    [desired_roll_rad, desired_pitch_rad, desired_yaw_rad],
-                    [0.0, 0.0, yaw_rate_dps * DEG2RAD],
-                );
-
+                // ---- Attitude solve (all modes) ----
                 let mpc_start = cortex_m::peripheral::DWT::cycle_count();
-                let mpc_out = mpc.solve(angles_rad, rates_rad);
+                let att_out = outer.attitude.solve(angles_rad, rates_rad);
                 mpc_time_us_last = dwt_elapsed_us(mpc_start);
                 if mpc_time_us_last > mpc_time_us_max {
                     mpc_time_us_max = mpc_time_us_last;
                 }
-                mpc_iters_last = mpc_out.iterations as u32;
+                mpc_iters_last = att_out.iterations as u32;
                 if mpc_iters_last > mpc_iters_max {
                     mpc_iters_max = mpc_iters_last;
                 }
 
-                [
-                    mpc_out.rate_setpoints_rads[0] * RAD2DEG,
-                    mpc_out.rate_setpoints_rads[1] * RAD2DEG,
-                    mpc_out.rate_setpoints_rads[2] * RAD2DEG,
-                ]
+                att_out.rate_sp_dps
             };
 
             // ---- Publish to fast inner loop ----
             OUTER_CMD.sender().send(OuterLoopCommand {
-                thrust: nav.current_thrust,
+                thrust: outer.thrust(),
                 rate_sp_degs,
                 armed: true,
             });
         } else {
             // Disarmed — zero everything, reset controllers
-            mpc.reset();
-            nav.alt_ctrl.reset();
-            nav.current_thrust = hover_throttle;
-            nav.rescue_loiter_s = None;
-            nav.rescue_landing = false;
+            outer.reset();
 
             OUTER_CMD.sender().send(OuterLoopCommand {
                 thrust: 0.0,
@@ -3779,7 +3776,7 @@ async fn navigation_task() {
             };
 
             let stick_thr_pct = (RcChannels::to_unit(last_rc.channels[2]) * 100.0) as u8;
-            let thrust_cmd_pct = (nav.current_thrust * 100.0) as u8;
+            let thrust_cmd_pct = (outer.nav.current_thrust * 100.0) as u8;
             defmt::info!(
                 "mode={} armed={} roll={:?}° pitch={:?}° yaw={:?}° thr={}% cmd={}% alt_t={=f32}m sats={}",
                 flight_mode,
@@ -3789,7 +3786,7 @@ async fn navigation_task() {
                 last_imu.angle[2],
                 stick_thr_pct,
                 thrust_cmd_pct,
-                nav.alt_target,
+                outer.nav.alt_target,
                 last_gps.satellites,
             );
             defmt::info!(
@@ -3840,26 +3837,7 @@ const TELEM_REPORT_FRAMES: u32 = 8000;
 async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
     defmt::info!("Fast inner loop started (8 kHz synced to IMU_DATA)");
 
-    // ---- PID rate inner loop (8 kHz) ----
-    // Gain scaling: since dt is 40x smaller (125us vs 5ms), the D-term filter
-    // needs adjustment if it was tuned for 200 Hz. For now we use the same gains,
-    // but tuning will likely be required.
-    let rate_gains = PidGains {
-        kp: 0.02,
-        ki: 0.005,
-        kd: 0.001,
-    };
-    let yaw_gains = PidGains {
-        kp: 0.03,
-        ki: 0.005,
-        kd: 0.0,
-    };
-    let limits = PidLimits {
-        integral_max: 0.3,
-        output_max: 0.5,
-        d_lpf_tau_s: 0.008,
-    };
-    let mut rate_pid = RatePidController::new(rate_gains, rate_gains, yaw_gains, limits);
+    let mut inner = InnerLoop::new(&FLIGHT_AIRFRAME, &FLIGHT_TUNING);
 
     // Seeded from the first DWT read; every later dt is measured (see loop).
     let mut last_cyc = cortex_m::peripheral::DWT::cycle_count();
@@ -3933,24 +3911,12 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
             let motor_outputs = if airmode {
                 // Airborne (throttle has crossed the floor this arm): full
                 // airmode keeps roll/pitch/yaw authority at low thrust.
-                let pid_output = rate_pid.update(cmd.rate_sp_degs, imu.gyro, dt);
-                QUAD_X.apply(&ControlDemand {
-                    thrust: cmd.thrust,
-                    roll: pid_output[0],
-                    pitch: pid_output[1],
-                    yaw: pid_output[2],
-                })
+                inner.step(cmd.thrust, cmd.rate_sp_degs, imu.gyro, dt)
             } else {
                 // Armed but still grounded (pre first throttle-up):
-                // collective thrust only, no torque, and hold the rate PID
-                // in reset so its integrator can't wind up before takeoff.
-                rate_pid.reset();
-                QUAD_X.apply_no_airmode(&ControlDemand {
-                    thrust: cmd.thrust,
-                    roll: 0.0,
-                    pitch: 0.0,
-                    yaw: 0.0,
-                })
+                // collective only, controller held in reset so its
+                // integrator can't wind up before takeoff.
+                inner.step_grounded(cmd.thrust)
             };
 
             // `from_normalised` emits MotorStop for v ≤ 0; otherwise a
@@ -4062,7 +4028,7 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
                 dshot.send(frames).await;
             }
         } else {
-            rate_pid.reset();
+            inner.reset();
             let frames: [DshotFrame; 4] = [DshotFrame::motor_stop(DSHOT_BIDIR); 4];
             // Disarmed still runs the RX phase under bidir: the ESC replies
             // to every frame, armed or not, and the line must be released

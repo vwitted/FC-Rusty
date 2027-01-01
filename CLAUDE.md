@@ -22,13 +22,14 @@ When making assertions - especially bold assertions or that existing code/logic/
 FC-Rusty is a Rust flight controller for the **DAKEFPV H743**
 (STM32H743VIT6, dual gyro) built on Embassy async.
 
-North-star: **high-authority attitude control via MPC**. Subordinate
-every other decision (estimation, sensors, arming, comms) to the
-stability and authority of the inner loop. See `PROJECT_STATUS.md`
-for the full state snapshot.
+It is not tied to one aircraft. Everything airframe-specific lives in
+`src/airframes/`; the controllers and the simulator are handed an
+`Airframe` and must not name one or carry its numbers. Controllers are
+interchangeable options in the slots of `src/control/stack.rs`. See
+`PROJECT_STATUS.md` for the full state snapshot.
 
-Control cascade: Position PD (5 Hz) → Attitude MPC (100 Hz) →
-Rate PID (8 kHz) → DShot. PosKF 8-state (GPS + baro + rangefinder + IMU predict)
+Control cascade as configured: Position PD (100 Hz) → Attitude MPC
+(100 Hz) → Rate PID (8 kHz) → DShot. PosKF 8-state (GPS + baro + rangefinder + IMU predict)
 at 100 Hz; MEKF attitude at 8 kHz.
 
 ---
@@ -104,6 +105,11 @@ see TUNING_DETAILS.md for information when pertinant to the task.
 ## Where things live
 
 - `src/main.rs` — Embassy task spawning, control loop, arming logic.
+- `src/airframe.rs`, `src/airframes/` — the airframe type and one file
+  per aircraft. `FLIGHT_AIRFRAME` / `FLIGHT_TUNING` in `main.rs` choose
+  what the firmware flies.
+- `src/control/stack.rs` — the control stack shared by the firmware and
+  both sim loops, and the `Tuning` type. Change the cascade here only.
 - `src/control/` — PID, MPC, altitude, position, mixer, arming FSM.
 - `src/estimation.rs` — PosKF: position, velocity, baro error, ground height.
 - `src/attitude_mekf.rs` — quaternion MEKF (gyro-bias state).

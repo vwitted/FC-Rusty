@@ -274,7 +274,7 @@ impl FrameGeometry {
     /// centre of gravity, and it accounts for the throttle-to-thrust curve
     /// being quadratic: thrust goes as the square of the command, so a
     /// thrust share of `k` needs a command share of `sqrt(k)` (see
-    /// `QuadParams::thrust_frac`). The column is normalised to mean 1.0,
+    /// `Airframe::thrust_frac`). The column is normalised to mean 1.0,
     /// so the meaning of the `thrust` demand — and therefore hover
     /// throttle — is unchanged.
     ///
@@ -321,47 +321,12 @@ impl FrameGeometry {
     }
 }
 
-/// This airframe: a 7-inch deadcat, measured 2026-09-20 and recorded in
-/// `docs/motor_body_measurements.md`.
-///
-/// Derived from the measured motor separations — rear pair 200 mm, front
-/// pair 300 mm, sides 230 mm — which are over-determined and agree: they
-/// predict a 336 mm diagonal against 330 mm measured. That fixes the
-/// lateral half-spans at 100/150 mm and the longitudinal motor span at
-/// 224.5 mm.
-///
-/// **The centre of gravity is 30 mm AFT of the motor centroid**, so the
-/// rear motors carry more of the hover load. That comes from the measured
-/// 100 mm rear / 160 mm front split, and it is robust: the two are taken
-/// to a common reference, and the OFFSET is half their difference, which
-/// is unchanged by wherever that reference sits.
-///
-/// The reference is the motors' outer edges, not their axes. Measured
-/// along the centre line the motors are 260 mm apart, 35.5 mm more than
-/// the 224.5 mm axis-to-axis span the separations give — one motor
-/// diameter, which is what edge-to-edge costs. Subtracting one radius
-/// from each end gives 82.5 and 142.5 mm, summing to 225 mm against the
-/// span's 224.5 mm. The set is consistent.
-///
-/// This is 3x the offset that the motor-to-CoG arm lengths (150/200 mm)
-/// suggested. Those are taken along the arm tubes rather than straight to
-/// the centre of gravity, and do not close on the motor span; the
-/// centre-line pair does.
-pub const DEADCAT_7IN: FrameGeometry = FrameGeometry {
-    //             x fwd    y right
-    motor_xy: [
-        /* M1 RR */ [-0.08225,  0.100],
-        /* M2 FR */ [ 0.14225,  0.150],
-        /* M3 RL */ [-0.08225, -0.100],
-        /* M4 FL */ [ 0.14225, -0.150],
-    ],
-    //           M1 RR   M2 FR  M3 RL  M4 FL
-    spin_ccw: [false,   true,  true, false],
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::airframes;
+
+    const DEADCAT_7IN: FrameGeometry = airframes::DEADCAT_7IN.geometry();
 
     #[test]
     fn test_hover_all_equal() {
@@ -513,7 +478,7 @@ mod tests {
 
     /// Net moment about the centre of gravity, N·m, for a set of motor
     /// COMMANDS. Commands are converted to thrust through the same
-    /// quadratic curve the plant uses (`QuadParams::thrust_frac`), because
+    /// quadratic curve the plant uses (`Airframe::thrust_frac`), because
     /// a balance that only holds in the linear approximation does not hold
     /// on the aircraft.
     ///

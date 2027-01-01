@@ -38,7 +38,7 @@ use core::f32::consts::PI;
 const GRAVITY: f32 = 9.81;
 
 /// Tuning gains for the position controller.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PositionGains {
     /// Proportional gain (m/s² per metre of position error).
     /// Higher = more aggressive homing. 0.5 is gentle, 2.0 is sporty.
@@ -74,6 +74,10 @@ pub struct PositionGains {
     /// where 15° merely drifts. Gating tilt on
     /// GpsAccelEstimator::is_fresh() is the principled fix and is not yet
     /// wired.
+    ///
+    /// A time budget on high tilt was considered and rejected: holding
+    /// against wind needs the tilt indefinitely, and an expiring budget can
+    /// limit-cycle (expire, drift, recover, fight, expire).
     ///
     /// And 45° now coincides exactly with mpc::MAX_ANGLE_RAD, so the
     /// reference sits on the solver's own state constraint with no margin.
@@ -122,20 +126,23 @@ pub struct PositionGains {
     pub max_tilt_rad_degraded: f32,
 }
 
-impl Default for PositionGains {
+impl PositionGains {
     /// Defaults suitable for GPS rescue. See `max_tilt_rad` — the tilt
     /// limit is set for the aircraft to actually reach home in wind, which
     /// is the opposite trade from the 15° this used to carry.
+    pub const DEFAULT: PositionGains = PositionGains {
+        kp: 0.8,
+        kd: 1.2,
+        max_tilt_rad: 45.0 * PI / 180.0,
+        // Inert by default -- see the field. Not 15 deg: that setting was
+        // measured to lose the aircraft at 20 and 25 m/s to save it at 33.
+        max_tilt_rad_degraded: 45.0 * PI / 180.0,
+    };
+}
+
+impl Default for PositionGains {
     fn default() -> Self {
-        Self {
-            kp: 0.8,
-            kd: 1.2,
-            max_tilt_rad: 45.0 * PI / 180.0,
-            // Inert by default -- see the field. Not 15 deg: that setting
-            // was measured to lose the aircraft at 20 and 25 m/s to save
-            // it at 33.
-            max_tilt_rad_degraded: 45.0 * PI / 180.0,
-        }
+        Self::DEFAULT
     }
 }
 

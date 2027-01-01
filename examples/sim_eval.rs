@@ -33,7 +33,8 @@ use std::process::ExitCode;
 
 use fc_rusty::sim::degrade::{ChannelFault, Degradation};
 use fc_rusty::sim::est_eval::{self, EstParams, EstRun, EstScenario};
-use fc_rusty::sim::harness::Tunables;
+use fc_rusty::airframes;
+use fc_rusty::control::stack::Tuning;
 
 // ---------------------------------------------------------------- config
 
@@ -252,7 +253,7 @@ struct Scenario {
     seeds: Vec<u64>,
     sc: EstScenario,
     params: EstParams,
-    tun: Tunables,
+    tun: Tuning,
     pass: PassRule,
 }
 
@@ -267,7 +268,7 @@ fn load_scenario(path: &str, overrides: &BTreeMap<String, Val>) -> Scenario {
         seeds: vec![1, 2, 3, 4],
         sc: EstScenario::nominal(),
         params: EstParams::firmware(),
-        tun: Tunables::firmware(),
+        tun: Tuning::BASE,
         pass: PassRule {
             max_rmse_attitude: f32::INFINITY,
             max_rmse_altitude: f32::INFINITY,
@@ -287,7 +288,14 @@ fn load_scenario(path: &str, overrides: &BTreeMap<String, Val>) -> Scenario {
             "seeds" => s.seeds = v.nums(k).iter().map(|&x| x as u64).collect(),
             "total_s" => sc.total_s = v.num(k),
             "start_alt" => sc.start_alt = v.num(k),
-            "wind_ned" => sc.plant.wind_ned = v.vec3(k),
+            "airframe" => match v {
+                Val::Str(n) => {
+                    sc.plant = airframes::find(n)
+                        .unwrap_or_else(|| die(&format!("airframe: no airframe matches '{n}'")))
+                }
+                _ => die("airframe: expected a string"),
+            },
+            "wind_ned" => sc.wind_ned = v.vec3(k),
             "pos_hold" => sc.pos_hold = v.boolean(k),
             "gps_outage_s" => {
                 let o = v.nums(k);
@@ -367,9 +375,9 @@ fn load_scenario(path: &str, overrides: &BTreeMap<String, Val>) -> Scenario {
                 sc.wind.n_gusts = r.len();
             }
             // The controller is part of the exam, not a tunable here.
-            "ctrl.rate_kp" => s.tun.rate.kp = v.num(k),
-            "ctrl.rate_ki" => s.tun.rate.ki = v.num(k),
-            "ctrl.rate_kd" => s.tun.rate.kd = v.num(k),
+            "ctrl.rate_kp" => s.tun.pid.rate.kp = v.num(k),
+            "ctrl.rate_ki" => s.tun.pid.rate.ki = v.num(k),
+            "ctrl.rate_kd" => s.tun.pid.rate.kd = v.num(k),
             "pass.max_rmse_attitude" => s.pass.max_rmse_attitude = v.num(k),
             "pass.max_rmse_altitude" => s.pass.max_rmse_altitude = v.num(k),
             "pass.max_overshoot" => s.pass.max_overshoot = v.num(k),
