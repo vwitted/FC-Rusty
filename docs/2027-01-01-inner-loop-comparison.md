@@ -242,9 +242,11 @@ flown. 20 steps of 50 ms, solved every 50 ms, at most 10 iterations.
 (The last row is in the order of the three above it.)
 
 - On paths within the limits the three are one controller.
-- At the limit the MPC is three to four times better than the feedback on
-  true state, and 10-20 % better with the estimators in the loop. There the
-  LQR does as well or better.
+- At the limit the MPC has a quarter to two fifths of the feedback's error on
+  true state. With the estimators in the loop it is 9 % and 19 % better on
+  the first two, with larger peaks (10.4 and 11.6 m against 8.7 and 9.6).
+  The LQR is better than the MPC on the circle and 6 % worse on the figure 8.
+- Past the limit, at 11 m/s, the MPC is no better than the feedback.
 - The existing flight modes stay under 4 m/s² and never reach the limit.
 - Which to use is for plan Task 18 to decide, by its rule.
 - tinympc-rs 0.2.0 has a sign error with an input reference
