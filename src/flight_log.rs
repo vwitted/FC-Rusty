@@ -264,16 +264,17 @@ pub const TAG: &str = "FLIGHT,";
 /// Parse one line of a dump. Other lines, and damaged ones, give `None`.
 pub fn parse_line(line: &str) -> Option<FlightSample> {
     let text = &line[line.find(TAG)? + TAG.len()..];
-    let mut b = [0u8; RECORD_LEN];
-    let mut n = 0;
-    for word in text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
-        if n == RECORD_LEN {
-            break;
-        }
-        b[n] = u8::from_str_radix(word.trim_start_matches("0x"), 16).ok()?;
-        n += 1;
+    FlightSample::decode(&parse_hex(text)?)
+}
+
+/// `N` bytes printed in hex, whatever stands between them.
+pub fn parse_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let mut b = [0u8; N];
+    let mut words = text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty());
+    for v in b.iter_mut() {
+        *v = u8::from_str_radix(words.next()?.trim_start_matches("0x"), 16).ok()?;
     }
-    (n == RECORD_LEN).then(|| FlightSample::decode(&b)).flatten()
+    Some(b)
 }
 
 /// Run `online_id` over a log, as it would have run in flight.

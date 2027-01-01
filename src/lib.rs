@@ -60,6 +60,7 @@ pub mod control {
 // capture that produces the data lives in the motor-test firmware.
 pub mod blackbox;
 pub mod flight_log;
+pub mod imu_capture;
 pub mod plant_capture;
 pub mod plant_fit;
 pub mod plant_log;

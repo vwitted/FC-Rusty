@@ -96,5 +96,8 @@ if [ -n "${DEFMT_LOG_FILE}" ]; then
   if [ "${DEFMT_LOG}" = "plant_capture" ]; then
     echo "    when the runs finish, fit them with:"
     echo "      scripts/plant-fit.sh ${DEFMT_LOG_FILE}"
+  elif [ "${DEFMT_LOG}" = "thrust_capture" ]; then
+    echo "    with the scale's nine readings in grams, fit it with:"
+    echo "      scripts/bench-fit.sh thrust ${DEFMT_LOG_FILE} <g,g,...>"
   fi
 fi

@@ -97,6 +97,11 @@ mpc-bench = []
 # motor-test loop.
 dshot-rx-probe = []
 
+# Bench capture of the raw IMUs: frame resonances from a tap, inertia from a
+# swing (src/imu_capture.rs). Drives no motors and does not fly. Build it
+# with scripts/imu-capture.sh, which sets IMU_CAPTURE.
+imu-capture = []
+
 # Flight blackbox: log the flight to flash bank 2 (src/flight_log.rs).
 #
 # Off by default. It costs a flash write per logged sample and a 8 KB

@@ -317,6 +317,14 @@ d`).
     still holding the 32-byte format is not written to until the dump build
     has read and erased it.
 
+14. **Bench captures for the airframe file (2027-01-01). Host-tested on
+    made-up dumps; not run on hardware.** `scripts/imu-capture.sh tap` and
+    `swing` record the raw IMUs for frame resonances and moments of inertia,
+    and drive no motors. `scripts/thrust-capture.sh` holds four throttles up
+    to the existing 25 % ceiling, props on, against a scale.
+    `scripts/bench-fit.sh` works out each result. What to measure, in order:
+    TUNING_DETAILS.md.
+
 ## ****Alpha Complete 03-05-2026****
 
 ### post-Alpha tweaks

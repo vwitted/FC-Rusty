@@ -102,6 +102,131 @@ pub fn command_at(t_ms: u32) -> Option<u8> {
     None
 }
 
+// ---- Thrust on a scale ----
+
+/// Holds of the thrust capture, percent. Stopped at both ends, so that the
+/// scale's own drift shows; up and then down, so that a falling battery does
+/// too. 25 % is `MAX_PCT`, and enough: it is near the throttle that hovers.
+pub const THRUST_PCT: [u8; 9] = [0, 10, 15, 20, 25, 20, 15, 10, 0];
+/// Length of a hold. The speed is averaged from `THRUST_SETTLE_MS` to the
+/// end, and the scale should be read in that time.
+pub const THRUST_HOLD_MS: u32 = 6000;
+pub const THRUST_SETTLE_MS: u32 = 2000;
+/// Without an answer from a turning motor for this long, stop everything.
+pub const THRUST_LOST_MS: u32 = 300;
+
+/// Hold number and time into it at `t_ms`, or `None` at the end.
+pub fn thrust_hold_at(t_ms: u32) -> Option<(usize, u32)> {
+    let i = (t_ms / THRUST_HOLD_MS) as usize;
+    (i < THRUST_PCT.len()).then_some((i, t_ms % THRUST_HOLD_MS))
+}
+
+/// Mean square electrical speed of each motor over a hold. The square,
+/// because thrust goes as it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HoldSpeed {
+    mean_sq: [f32; 4],
+    n: [u32; 4],
+    /// Time since each motor last answered, ms.
+    silent_ms: [f32; 4],
+}
+
+impl HoldSpeed {
+    /// One telemetry reply per motor, `dt_ms` after the last. `t_ms` is the
+    /// time into the hold.
+    pub fn push(&mut self, t_ms: u32, period_us: [Option<u32>; 4], dt_ms: f32) {
+        for m in 0..4 {
+            match period_us[m].filter(|&p| p > 0) {
+                Some(p) => {
+                    self.silent_ms[m] = 0.0;
+                    if t_ms >= THRUST_SETTLE_MS {
+                        let w = 2.0e6 * core::f32::consts::PI / p as f32;
+                        self.n[m] += 1;
+                        self.mean_sq[m] += (w * w - self.mean_sq[m]) / self.n[m] as f32;
+                    }
+                }
+                None => self.silent_ms[m] += dt_ms,
+            }
+        }
+    }
+
+    /// A motor that should be turning has gone quiet: a loose prop, a dead
+    /// ESC, or no battery.
+    pub fn lost(&self, t_ms: u32, pct: u8) -> bool {
+        pct > 0
+            && t_ms >= THRUST_SETTLE_MS
+            && self.silent_ms.iter().any(|&s| s > THRUST_LOST_MS as f32)
+    }
+
+    /// RMS electrical speed, rad/s.
+    pub fn rms(&self) -> [f32; 4] {
+        self.mean_sq.map(libm::sqrtf)
+    }
+}
+
+/// One hold of a thrust capture, as the host reads it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThrustHold {
+    pub index: usize,
+    pub pct: u8,
+    /// RMS electrical speed per motor, rad/s.
+    pub speed: [f32; 4],
+}
+
+/// `THRUST,<index>,<percent>,<speed x4>`.
+pub fn parse_thrust_line(line: &str) -> Option<ThrustHold> {
+    let mut f = line[line.find("THRUST,")? + 7..].split(',').map(str::trim);
+    let (index, pct) = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
+    let mut speed = [0.0; 4];
+    for s in speed.iter_mut() {
+        *s = f.next()?.parse().ok()?;
+    }
+    Some(ThrustHold { index, pct, speed })
+}
+
+/// Thrust per speed squared, from a scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThrustFit {
+    /// N per (rad/s)², one motor, mechanical speed.
+    pub k: f32,
+    /// RMS of what the fit leaves, N.
+    pub residual: f32,
+    /// Exponent of speed that fits best. 2 in free air; well away from it,
+    /// something else acted on the scale.
+    pub exponent: f32,
+}
+
+/// Fit `thrust = k·Σω²` to rows of (Σω² over the motors, N). `None` unless
+/// there are at least three rows with thrust, at two speeds or more that
+/// differ by a quarter.
+pub fn fit_thrust(rows: &[(f32, f32)]) -> Option<ThrustFit> {
+    let good = || rows.iter().filter(|r| r.0 > 0.0 && r.1 > 0.0);
+    let n = good().count();
+    let (lo, hi) = good().fold((f32::MAX, 0.0f32), |(l, h), r| (l.min(r.0), h.max(r.0)));
+    if n < 3 || hi < 1.5 * lo {
+        return None;
+    }
+    let top = hi; // scaled, or the squares leave f32's range
+    let (mut xy, mut xx) = (0.0f32, 0.0f32);
+    for &(x, y) in good() {
+        xy += x / top * y;
+        xx += x / top * (x / top);
+    }
+    let k = xy / xx / top;
+    let residual = libm::sqrtf(good().map(|&(x, y)| (y - k * x) * (y - k * x)).sum::<f32>() / n as f32);
+    // Slope of log thrust against log speed.
+    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for &(x, y) in good() {
+        let (x, y) = (0.5 * libm::logf(x / top), libm::logf(y));
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+    }
+    let m = n as f32;
+    Some(ThrustFit { k, residual, exponent: (m * sxy - sx * sy) / (m * sxx - sx * sx) })
+}
+
 /// Fixed-point command value for a throttle percent, as stored in a
 /// `PlantSample`.
 pub fn cmd_units(pct: u8) -> u16 {
@@ -291,5 +416,87 @@ mod tests {
     fn cmd_units_round_trip_through_the_sample() {
         let s = PlantSample { cmd: [cmd_units(25); 4], ..PlantSample::default() };
         assert!((s.cmd_f32(0) - 0.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_thrust_profile_never_exceeds_the_ceiling_and_starts_and_ends_stopped() {
+        assert!(THRUST_PCT.iter().all(|&p| p <= MAX_PCT));
+        assert_eq!((THRUST_PCT[0], THRUST_PCT[8]), (0, 0));
+        assert_eq!(thrust_hold_at(0), Some((0, 0)));
+        assert_eq!(thrust_hold_at(THRUST_HOLD_MS * 4 + 10), Some((4, 10)));
+        assert_eq!(thrust_hold_at(THRUST_HOLD_MS * 9), None);
+    }
+
+    #[test]
+    fn a_hold_averages_settled_speed_only() {
+        let mut h = HoldSpeed::default();
+        // 5000 rad/s while settling, then 4000.
+        for (t, w) in [(0, 5000.0f32), (1999, 5000.0), (2000, 4000.0), (5999, 4000.0)] {
+            let p = (2.0e6 * core::f32::consts::PI / w) as u32;
+            h.push(t, [Some(p), Some(p), Some(p), None], 0.125);
+        }
+        let s = h.rms();
+        assert!((s[0] - 4000.0).abs() < 5.0 && s[3] == 0.0, "{s:?}");
+    }
+
+    #[test]
+    fn a_motor_gone_quiet_stops_the_run() {
+        let mut h = HoldSpeed::default();
+        let all = [Some(1000); 4];
+        let one_dead = [Some(1000), None, Some(1000), Some(1000)];
+        h.push(2000, all, 0.125);
+        for _ in 0..2000 {
+            h.push(2500, one_dead, 0.125); // 250 ms
+        }
+        assert!(!h.lost(2500, 20), "a short gap is telemetry loss");
+        for _ in 0..1000 {
+            h.push(2600, one_dead, 0.125);
+        }
+        assert!(h.lost(2600, 20));
+        assert!(!h.lost(2600, 0), "stopped motors do not answer");
+        h.push(2601, all, 0.125);
+        assert!(!h.lost(2601, 20));
+    }
+
+    /// As a kitchen scale reads: 3 % errors, and the motors unequal.
+    #[test]
+    fn recovers_k_thrust() {
+        let k = 4.1e-6f32;
+        let noise = [0.02, -0.03, 0.01, 0.03, -0.02, -0.01, 0.0];
+        let rows: Vec<(f32, f32)> = [520.0f32, 610.0, 680.0, 740.0, 675.0, 605.0, 515.0]
+            .iter()
+            .zip(noise)
+            .map(|(w, e)| {
+                let sum = 4.0 * w * w;
+                (sum, k * sum * (1.0 + e))
+            })
+            .collect();
+        let f = fit_thrust(&rows).unwrap();
+        assert!((f.k / k - 1.0).abs() < 0.02 && (f.exponent - 2.0).abs() < 0.15, "{f:?}");
+    }
+
+    #[test]
+    fn a_disturbed_scale_shows_in_the_exponent() {
+        // Wash on the platform takes back a part that grows with speed.
+        let rows: Vec<(f32, f32)> = [500.0f32, 600.0, 700.0, 800.0]
+            .iter()
+            .map(|w| (4.0 * w * w, 1.0e-3 * w * w * (w / 800.0)))
+            .collect();
+        assert!(fit_thrust(&rows).unwrap().exponent > 2.7);
+    }
+
+    #[test]
+    fn rejects_a_single_level() {
+        assert!(fit_thrust(&[(1.0e6, 4.0), (1.01e6, 4.1), (0.99e6, 3.9)]).is_none());
+        assert!(fit_thrust(&[(1.0e6, 4.0), (2.0e6, 8.0)]).is_none());
+        assert!(fit_thrust(&[]).is_none());
+    }
+
+    #[test]
+    fn thrust_lines_are_read_back() {
+        let h = parse_thrust_line("9.1 INFO  THRUST,3,20,4712.5,4650,4700,4633.25").unwrap();
+        assert_eq!((h.index, h.pct, h.speed), (3, 20, [4712.5, 4650.0, 4700.0, 4633.25]));
+        assert!(parse_thrust_line("THRUST CAPTURE -- PROPS ON").is_none());
+        assert!(parse_thrust_line("THRUST_END,9").is_none());
     }
 }

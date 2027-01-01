@@ -138,6 +138,24 @@ const fn env_bidir_ok(v: Option<&str>) -> bool {
     i == j || (j - i == 1 && (b[i] == b'0' || b[i] == b'1'))
 }
 
+const fn is_digit(v: Option<&str>, digit: u8) -> bool {
+    let Some(s) = v else { return false };
+    let b = s.as_bytes();
+    let (i, j) = trimmed(b);
+    j - i == 1 && b[i] == digit
+}
+const fn is_one(v: Option<&str>) -> bool {
+    is_digit(v, b'1')
+}
+const fn is_zero(v: Option<&str>) -> bool {
+    is_digit(v, b'0')
+}
+
+/// Run the thrust capture (`plant_capture::THRUST_PCT`) in place of
+/// everything else. Opt-in, and only on an exact 1, like `PLANT_CAPTURE`.
+#[allow(dead_code)]
+const THRUST_CAPTURE: bool = is_one(option_env!("THRUST_CAPTURE"));
+
 // Fail the motor-test build outright on unparseable values for the env vars
 // it knows about. Unset vars still default; misspelt *names* remain
 // undetectable — the startup banner logging the resolved config covers those.
@@ -150,6 +168,15 @@ const _: () = {
     assert!(env_bidir_ok(option_env!("BIDIR")), "BIDIR must be 0 or 1");
     assert!(env_u8_ok(option_env!("LOOP_KHZ")), "LOOP_KHZ must be an integer (kHz)");
     assert!(env_u8_ok(option_env!("PLANT_RUNS")), "PLANT_RUNS must be an integer 1-50");
+    assert!(env_bidir_ok(option_env!("THRUST_CAPTURE")), "THRUST_CAPTURE must be 0 or 1");
+    assert!(
+        !(is_one(option_env!("THRUST_CAPTURE")) && is_one(option_env!("PLANT_CAPTURE"))),
+        "THRUST_CAPTURE and PLANT_CAPTURE are separate runs; set one"
+    );
+    assert!(
+        !(is_one(option_env!("THRUST_CAPTURE")) && is_zero(option_env!("BIDIR"))),
+        "THRUST_CAPTURE measures rotor speed, which needs BIDIR=1"
+    );
 };
 
 /// Read the build-time env values and resolve them into a clamped config.
@@ -188,7 +215,15 @@ pub async fn run(p: embassy_stm32::Peripherals) -> ! {
     // against the stamp echoed by scripts/flash-motor-test.sh.
     defmt::info!("motor-test build: [{=str}]", env!("FC_BUILD_STAMP"));
 
-    if cfg.profile {
+    if THRUST_CAPTURE {
+        defmt::warn!(
+            "THRUST CAPTURE — PROPS ON, AIRCRAFT STRAPPED TO THE SCALE. All four motors, {=usize} holds of {=u32} s, to {=u8}%. Starts in 13 s; disconnect the battery to stop",
+            crate::plant_capture::THRUST_PCT.len(),
+            crate::plant_capture::THRUST_HOLD_MS / 1000,
+            crate::plant_capture::THRUST_PCT.iter().fold(0u8, |m, &p| m.max(p)),
+        );
+        Timer::after(Duration::from_secs(5)).await;
+    } else if cfg.profile {
         // Deliberately a different warning. The ordinary motor test wants
         // props OFF; a plant capture is worthless with them off, because
         // the lag being measured is dominated by the aerodynamic load on
@@ -251,6 +286,16 @@ pub async fn run(p: embassy_stm32::Peripherals) -> ! {
             dshot.send(stop).await;
         }
         ticker.next().await;
+    }
+
+    if THRUST_CAPTURE {
+        run_thrust(&mut dshot, &mut ticker, cfg).await;
+        // As after a plant capture: never on into the constant-throttle
+        // loop, with props fitted.
+        defmt::warn!("thrust capture: over. DShot output stopped, ESCs disarmed. Disconnect the battery.");
+        loop {
+            Timer::after(Duration::from_secs(3600)).await;
+        }
     }
 
     if cfg.profile {
@@ -374,6 +419,15 @@ mod tests {
         }
         // Whitespace around a real 1 is still a 1 -- shell quoting adds it.
         assert!(parse_config([None; 4], None, None, Some(" 1 "), None).profile);
+    }
+
+    #[test]
+    fn thrust_capture_is_opt_in_and_only_on_an_exact_one() {
+        assert!(!THRUST_CAPTURE, "set in the environment of a test run");
+        assert!(is_one(Some("1")) && is_one(Some(" 1 ")));
+        for other in [None, Some(""), Some("0"), Some("11"), Some("yes"), Some("release")] {
+            assert!(!is_one(other), "{other:?}");
+        }
     }
 
     #[test]
@@ -570,4 +624,72 @@ async fn run_profile(
         );
     }
     defmt::info!("PLANT_END");
+}
+
+/// Hold each throttle of `plant_capture::THRUST_PCT` and report the rotor
+/// speeds, for a scale to be read against. Stops all motors at once if one
+/// that should be turning stops answering.
+#[cfg(feature = "motor-test")]
+async fn run_thrust(
+    dshot: &mut crate::drivers::dshot_bitbang::DshotBitbang<'static>,
+    ticker: &mut embassy_time::Ticker,
+    cfg: MotorTestConfig,
+) {
+    use crate::drivers::dshot_bb_decode::BbTelemetry;
+    use crate::drivers::dshot_frame::DshotFrame;
+    use crate::plant_capture::{thrust_hold_at, HoldSpeed, MAX_PCT as CEILING, THRUST_PCT};
+
+    let loop_hz = cfg.loop_khz as u32 * 1000;
+    let mut speed = HoldSpeed::default();
+    let mut current = usize::MAX;
+    let mut frame: u32 = 0;
+    let mut done = 0;
+    // One line per hold while the motors turn: the logger queues it.
+    let report = |i: usize, s: &HoldSpeed| {
+        let w = s.rms();
+        defmt::info!(
+            "THRUST,{=usize},{=u8},{=f32},{=f32},{=f32},{=f32}",
+            i, THRUST_PCT[i], w[0], w[1], w[2], w[3],
+        );
+    };
+    while let Some((hold, t_ms)) = thrust_hold_at((frame as u64 * 1000 / loop_hz as u64) as u32) {
+        let pct = THRUST_PCT[hold].min(CEILING).min(MAX_PCT);
+        if hold != current {
+            if current != usize::MAX {
+                report(current, &speed);
+                done += 1;
+            }
+            defmt::warn!("hold {=usize} of {=usize}: {=u8} % -- read the scale in the last 4 s", hold + 1, THRUST_PCT.len(), pct);
+            speed = HoldSpeed::default();
+            current = hold;
+        }
+        let f: [DshotFrame; 4] =
+            core::array::from_fn(|_| DshotFrame::from_normalised(pct as f32 / 100.0, true));
+        let telem = dshot.send_and_decode(f).await;
+        speed.push(
+            t_ms,
+            core::array::from_fn(|m| match telem[m] {
+                BbTelemetry::Erpm { period_us } => Some(period_us),
+                _ => None,
+            }),
+            1000.0 / loop_hz as f32,
+        );
+        if speed.lost(t_ms, pct) {
+            defmt::error!("thrust capture: a motor stopped answering -- ALL MOTORS STOPPED. Check props, ESCs and battery");
+            current = usize::MAX;
+            break;
+        }
+        frame += 1;
+        ticker.next().await;
+    }
+    let stop: [DshotFrame; 4] = [DshotFrame::motor_stop(true); 4];
+    for _ in 0..loop_hz / 2 {
+        dshot.send_and_receive(stop).await;
+        ticker.next().await;
+    }
+    if current != usize::MAX {
+        report(current, &speed);
+        done += 1;
+    }
+    defmt::info!("THRUST_END,{=usize}", done);
 }

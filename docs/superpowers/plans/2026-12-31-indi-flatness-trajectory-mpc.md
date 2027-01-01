@@ -22,7 +22,7 @@ Each has a default, so none blocks Tasks 1-10.
 |---|---|---|---|
 | Q1 | Exact prop (diameter, pitch, blades), motor model and KV, magnet count, and ESC firmware? | Rotor inertia, yaw torque and top speed. `plant_fit` assumes 7 pole pairs; a wrong count scales every rotor speed. | 7 in, 7 pole pairs, fitted values from Task 4 |
 | Q2 | All-up weight as it will fly, with GPS, rangefinder and battery? | Sets the hover point and the scale-test target. The recorded 750 g predates the range module. | 0.750 kg |
-| Q3 | May the bench throttle cap rise from 25 % to 40 % for the scale test, with the frame ballasted? | Hover is estimated at 26 %, just above today's `MAX_PCT`. Without it the thrust curve stops short of hover. | No change; extrapolate from 25 % |
+| Q3 | May the bench throttle cap rise from 25 % to 40 % for the scale test, with the frame ballasted? | Hover is estimated at 26 %, just above today's `MAX_PCT`. Without it the thrust curve stops short of hover. | No change; extrapolate from 25 %. **Not needed, 2027-01-01: see Task 4** |
 | Q4 | What should fly trajectories: only the existing modes (PosHold, GPS home, Land), or waypoint missions too? | MPC pays off on demanding trajectories. The existing modes rarely produce one, so without missions it may stay a sim-only result. | **Answered 2027-01-01: waypoint flying is wanted.** See Task 20 (provisional) |
 | Q5 | What limits do you want: tilt, body rates, speed? | Sets the envelope that tuning and sweeps are scored on. Today: 30° stick, 45° position tilt, 40 °/s from the MPC. | 45° tilt, 200 °/s roll/pitch, 90 °/s yaw, 15 m/s |
 | Q6 | May in-flight identification adjust INDI's model live, or only log? | Live adaptation tracks prop wear and payload, but a bad estimate dedestabilises the inner loop. | **Answered 2027-01-01: live use wanted as an option, off by default** until tested thoroughly in normal flight. See Task 15 |
@@ -122,8 +122,8 @@ Fields this plan still needs are added by the task that first uses them: `k_thru
 
 The build reads the unfiltered IMU at 8 kHz into RAM (2 s = 16000 samples x 12 B = 192 KB), then dumps with nothing spinning. It never drives motors. Tap mode triggers on an acceleration jump; swing mode decimates to 200 Hz for 60 s.
 
-- [ ] Tests: `mode_peaks_finds_two_tones` (95 and 210 Hz decaying tones in noise, each within 2 Hz); `swing_formula` (`I = m·g·D²·T²/(16π²L)` reproduces a synthetic period within 0.1 %); `pretrigger_is_kept`.
-- [ ] Implement, build with `--features imu-capture`, commit.
+- [x] Tests: `mode_peaks_finds_two_tones` (95 and 210 Hz decaying tones in noise, each within 2 Hz); `swing_formula` (`I = m·g·D²·T²/(16π²L)` reproduces a synthetic period within 0.1 %); `pretrigger_is_kept`.
+- [x] Implemented 2027-01-01. Changed from the design: a tap is 0.5 s, with 16 ms from before it, so that 45 taps take minutes to send and not half an hour. `scripts/bench-fit.sh` fits all three captures.
 - [ ] **User, tap test:** battery fitted, props off, frame hanging or on soft foam. Tap each motor mount, each arm midpoint and the centre plate, five taps each.
 - [ ] **User, swing test:** hang the frame level from two equal parallel strings spaced equally about the CoG. Twist about 10° and release. Repeat for roll, pitch and yaw axes. Report string length and separation.
 
@@ -133,7 +133,8 @@ The build reads the unfiltered IMU at 8 kHz into RAM (2 s = 16000 samples x 12 B
 
 **Produces:** a staircase profile (5 s holds, 10-40 % or up to the Q3 cap, abort on power loss) logging mean eRPM per hold; `fit_thrust(rows: &[(f32 /*Σω²*/, f32 /*N*/)]) -> (k_thrust, residual_rms)`.
 
-- [ ] Tests: `recovers_k_thrust` (3 % scale noise, within 2 %); `rejects_single_level`; `profile_never_exceeds_cap`.
+- [x] Tests: `recovers_k_thrust` (3 % scale noise, within 2 %); `rejects_single_level`; `profile_never_exceeds_cap`.
+- [x] Implemented 2027-01-01. Holds 0, 10, 15, 20, 25, 20, 15, 10, 0 % for 6 s each. Q3 falls away: 25 % gives about the aircraft's weight, which a kitchen scale resolves well, and the ceiling stays. Upside down is recommended, so that thrust presses it onto the scale.
 - [ ] **User:** props on, frame ballasted to at least twice the highest expected thrust and strapped to the scale, clear of the ground plane where possible. Note the scale reading per hold. Thrust is the weight lost.
 - [ ] Update `DEADCAT_7IN` with `k_thrust`, inertia and the speed curve; commit with the logs.
 

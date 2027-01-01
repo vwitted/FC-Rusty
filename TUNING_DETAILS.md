@@ -51,8 +51,29 @@ cargo profile, and assigning to an already-exported name keeps it
 exported, so `PROFILE=1 scripts/flash-motor-test.sh` reached cargo as
 `PROFILE=release` and silently turned the capture off.
 
+## Measuring an airframe
+
+What replaces the estimates in `src/airframes/<frame>.rs`. The head of each
+script says how to set up.
+
+| Figure | Capture | Result |
+|---|---|---|
+| `mass` | Weigh it as it will fly, battery fitted | |
+| `motor_tau`, `speed_curve` | `plant-capture.sh` (done 2026-09-12) | `plant-fit.sh` |
+| `max_thrust` | `thrust-capture.sh`, **props on, strapped down** | `bench-fit.sh thrust` |
+| `inertia` | `imu-capture.sh swing`, props off | `bench-fit.sh inertia` |
+| Frame resonances | `imu-capture.sh tap`, props off | `bench-fit.sh modes` |
+| `pole_pairs` | Count the magnets in a motor bell and halve it | |
+| All of it together | `blackbox-record.sh`, a brisk flight | `flight-log.sh` |
+
+Thrust before the flight log: a flight shows thrust over inertia, and not
+either alone. With thrust and inertia both measured, the flight log should
+give 1.00 throughout; where it does not, one of them is wrong. Change the
+matching entry of `sources` to `Measured` with each figure, then run the
+tuner again.
+
 Flashing needs `dfu-util` and `lsusb`, so it is a Debian job; only
-`plant-fit` and `flight-log` have a `.cmd` twin.
+`plant-fit`, `bench-fit` and `flight-log` have a `.cmd` twin.
 
 ---
 

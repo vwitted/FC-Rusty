@@ -44,6 +44,9 @@ fn emit_motor_test_env_deps() {
         "PLANT_CAPTURE",
         // Number of consecutive capture runs; same reasoning as above.
         "PLANT_RUNS",
+        "THRUST_CAPTURE",
+        // tap or swing, for the imu-capture feature (src/imu_capture.rs).
+        "IMU_CAPTURE",
     ] {
         println!("cargo:rerun-if-env-changed={var}");
     }

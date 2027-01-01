@@ -109,6 +109,10 @@ mod airframes;
 mod attitude_mekf;
 mod estimation;
 mod flight_log;
+#[cfg(feature = "imu-capture")]
+mod imu_capture;
+#[cfg(feature = "imu-capture")]
+mod imu_capture_hw;
 mod gps_accel;
 mod gps_latency;
 mod imu_filter;
@@ -122,6 +126,8 @@ mod motor_test;
 // point, as motor-test does, so the two cannot be combined.
 #[cfg(feature = "mpc-bench")]
 mod mpc_bench;
+#[cfg(all(feature = "imu-capture", any(feature = "motor-test", feature = "mpc-bench")))]
+compile_error!("imu-capture runs from the flight main(); enable it alone");
 #[cfg(all(feature = "motor-test", feature = "mpc-bench"))]
 compile_error!("motor-test and mpc-bench each provide main(); enable one");
 
@@ -634,6 +640,36 @@ async fn main(spawner: Spawner) {
         if source != Source::Measured {
             defmt::info!("airframe: {} is not measured ({})", figure, source);
         }
+    }
+
+    // ---- Raw IMU capture ----
+    // Before anything else is spawned: no RC, no arming and no DShot, so
+    // this build cannot turn a motor. Same pins and mounting as the flight
+    // build below.
+    #[cfg(feature = "imu-capture")]
+    {
+        use drivers::icm42688::{Icm42688, Orientation};
+        use embassy_stm32::gpio::{Level, Output, Speed};
+        use embassy_stm32::spi::{Config as SpiConfig, Spi};
+
+        let mut spi_cfg = SpiConfig::default();
+        spi_cfg.frequency = embassy_stm32::time::Hertz(10_000_000);
+        let spi1 = Spi::new(p.SPI1, p.PA5, p.PA7, p.PA6, p.DMA2_CH3, p.DMA2_CH0, spi_cfg);
+        let cs1 = Output::new(p.PA4, Level::High, Speed::VeryHigh);
+        let imu1 = match Icm42688::new(spi1, cs1, Orientation::Roll180).await {
+            Ok(d) => d,
+            Err(e) => defmt::panic!("IMU1 init failed: {:?}", e),
+        };
+        let spi4 = Spi::new(p.SPI4, p.PE12, p.PE14, p.PE13, p.DMA1_CH0, p.DMA1_CH1, spi_cfg);
+        let cs2 = Output::new(p.PB1, Level::High, Speed::VeryHigh);
+        let imu2 = match Icm42688::new(spi4, cs2, Orientation::Pitch180).await {
+            Ok(d) => Some(d),
+            Err(e) => {
+                defmt::warn!("IMU2 init failed: {:?} -- IMU1 only", e);
+                None
+            }
+        };
+        imu_capture_hw::run(imu1, imu2).await;
     }
 
     // ---- Blackbox dump ----

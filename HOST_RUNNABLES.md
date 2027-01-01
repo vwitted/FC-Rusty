@@ -44,6 +44,8 @@ GA_DETAIL=1              with GA_EVAL: print every case's score as CSV
 ```
 
 `flight_log <dump>` (`scripts/flight-log.sh`) reads a blackbox dump.
+`fit_modes`, `fit_inertia` and `fit_thrust` (`scripts/bench-fit.sh`) read the
+bench captures; see TUNING_DETAILS.md.
 
 `id_compare <tuning>` flies aircraft that differ from their airframe file and
 shows what in-flight identification finds, and the effect of using it.
