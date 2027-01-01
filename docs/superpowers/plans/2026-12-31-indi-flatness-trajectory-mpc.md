@@ -1,8 +1,10 @@
 # INDI, Flatness Control and Trajectory MPC Implementation Plan
 
+> **Status 2027-01-01:** Task 1 done. Revised after review: controllers are interchangeable options (section 3a), and PID and the attitude MPC stay available in firmware.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Replace the rate PID and mixer with INDI and constrained allocation driven by eRPM, put flatness-based trajectory control above it, move MPC from the attitude layer to the trajectory layer, and measure in simulation when the MPC is worth running.
+**Goal:** Add INDI with constrained allocation, flatness-based trajectory control and a trajectory MPC as options beside the existing controllers, on any airframe, and measure in simulation which combination to fly.
 
 **Architecture:** One airframe definition supplies every physical constant; gains follow from it by formula or by the tuner. Position references pass through a flatness controller (DFBC) or a translational MPC. Both output a NED acceleration, so everything below is shared: tilt-prioritised attitude law, INDI, weighted least-squares (WLS) allocation in rotor-speed-squared space, rotor-speed loop, DShot.
 
@@ -27,12 +29,13 @@ Each has a default, so none blocks Tasks 1-10.
 
 Your tap-test reading is right: raw IMU samples recorded while you tap points on the frame. Task 3 builds that, and the same capture serves the swing test for inertia.
 
-Assumptions from your answers: no PID-first flight and no runtime switch. The previous commit is the fallback. PID and the attitude MPC stay in the library as sim baselines only.
+These questions concern one airframe, the 7-inch deadcat. They are answered in `src/airframes/deadcat_7in.rs` when data is available and do not block the rest.
+
+Assumptions from your answers: no PID-first flight. The controller combination is chosen at build time, not in flight.
 
 ## 2. Findings that shape the plan
 
 **From the repository (checked in code at `a7cd004`)**
-- `main.rs:3937` and `sim/est_eval.rs:544` hard-code `QUAD_X`. `main.rs:3384` hard-codes hover throttle 0.294. Motor positions are duplicated in `mixer.rs` and `sim.rs`. A frame change therefore touches at least four files.
 - `control_loop` awaits the DShot frame inline. TX plus the RX window is about 91 µs of a 125 µs period, which leaves about 34 µs for all other work. INDI needs DShot in its own task.
 - `ImuFilter` rounds the filtered gyro to `i16`. INDI differentiates that signal, so the gyro path should stay `f32`.
 - `PosKf` publishes at 100 Hz. Feedback between MPC solves therefore only helps if the MPC runs below 100 Hz.
@@ -51,7 +54,7 @@ Assumptions from your answers: no PID-first flight and no runtime switch. The pr
 | INDI, rotor-speed lead 2.5, rate gain 48 | 89 ms | 0.87° |
 
 - INDI is not automatically better than a well-tuned PID with an integrator. Most of its benefit here came from the rotor-speed loop.
-- With inertia 1.8x and thrust 0.5x the modelled values, every INDI setting oscillated and the PID did not. Hence identification (Tasks 3-5) and the gate in Task 10 precede the firmware cutover.
+- With inertia 1.8x and thrust 0.5x the modelled values, every INDI setting oscillated and the PID did not. Hence identification (Tasks 3-5) and the gate in Task 10 precede flying INDI.
 - INDI rate made no visible difference from 500 Hz to 8 kHz. 2 kHz is used, matching INDIflight.
 
 **From the primary source (Sun et al., arXiv 2109.01365, Table VIII)**
@@ -69,6 +72,23 @@ Assumptions from your answers: no PID-first flight and no runtime switch. The pr
 - Record material changes in `PROJECT_STATUS.md`. Comments state facts and reasons only.
 - Code read for reference: INDIflight (GPL) and Cybflight (Apache-2.0). Do not copy INDIflight code; this repository is MIT.
 
+## 3a. Slots
+
+Each slot has a fixed output type. Any option can sit above or below any other.
+
+| Slot | Options (new in **bold**) | Output |
+|---|---|---|
+| Trajectory | PD, **DFBC**, **LQR**, **trajectory MPC** | attitude reference (PD); **acceleration reference** (others) |
+| Attitude | MPC, angle-P, **tilt-prioritised** | rate setpoint, **rate-acceleration feedforward** |
+| Inner | PID + mixer, **INDI + WLS** | four motor commands |
+
+- Options are enum variants in `control/stack.rs`, with one settings block each in `Tuning`.
+- Independent of the slots, and switchable: rotor-speed loop (usable under PID too), notches, force observer, drag feedforward.
+- A lower option that cannot use a feedforward term ignores it. PID ignores rate acceleration.
+- Gains depend on the layer below. `Tuning` therefore belongs to one airframe and one combination, and comparisons use separately tuned sets.
+- Not switchable: the DShot task split and the `f32` gyro path.
+- A controller that spans slots, such as MPC straight to rotor thrust, would need its own composite slot. None is planned.
+
 ## 4. Review focus
 
 1. **eRPM lost on one motor in flight:** control continues on that motor's lag model. Test in Task 7.
@@ -81,42 +101,14 @@ Assumptions from your answers: no PID-first flight and no runtime switch. The pr
 
 ## Phase A - Groundwork and measurement
 
-### Task 1: Single airframe definition
+### Task 1: Airframe data and shared control stack (done 2027-01-01)
 
-**Files:** Create `src/airframe.rs`. Modify `src/lib.rs`, `src/main.rs`, `src/control/mixer.rs`, `src/sim/{sim,harness,est_eval}.rs`, `CLAUDE.md`.
+- [x] `src/airframe.rs`, `src/airframes/{racer_5in,deadcat_7in}.rs`: physical figures with their sources, `validate()`, derived mixer and hover throttle, lookup by name.
+- [x] `src/control/stack.rs`: `Stack`, `Tuning`, `AttitudeLoop`, `OuterLoop`, `InnerLoop`. Used by `main.rs`, `sim/harness.rs` and `sim/est_eval.rs` in place of three copies of the cascade.
+- [x] Sim plant and controller model are separate `Airframe` values.
+- [x] Both sim baselines unchanged.
 
-**Produces:**
-```rust
-pub struct Airframe {
-    pub name: &'static str,
-    pub mass_kg: f32,
-    pub inertia: [f32; 3],              // kg·m², body x y z
-    pub motor_xy: [[f32; 2]; 4],        // m from CoG, [forward, right]
-    pub spin_ccw: [bool; 4],
-    pub pole_pairs: u8,
-    pub k_thrust: f32,                  // N per (rad/s)²
-    pub k_yaw: f32,                     // yaw torque / thrust, m
-    pub rotor_inertia: f32,             // kg·m²; 0 disables the rotor-acceleration term
-    pub motor_tau_s: [f32; 4],
-    pub speed_curve: SpeedCurve,        // ω = a·δ + b·√δ + c, rad/s
-    pub speed_min: f32, pub speed_max: f32, // rad/s
-    pub drag_lin: [f32; 3],             // 1/s, mass-normalised; 0 until fitted
-    pub tuning: Tuning,                 // written by the tuner; see Task 10
-}
-pub const DEADCAT_7IN: Airframe;
-pub const ACTIVE: &Airframe = &DEADCAT_7IN;     // the one line a fork changes
-impl Airframe { fn hover_speed(&self)->f32; fn hover_throttle(&self)->f32; fn mixer(&self)->Mixer<4>; }
-impl SpeedCurve { fn speed(&self, throttle:f32)->f32; fn throttle(&self, speed:f32)->f32; }
-```
-
-- [ ] Write tests: `speed_curve_round_trips` (error < 1e-3 over throttle 0.05-1.0); `deadcat_mixer_matches_existing` (equals `mixer::DEADCAT_7IN.mixer()` exactly); `hover_balances_weight` (`4·k_thrust·ω² = m·g` within 1e-4).
-- [ ] Run `scripts/test-host.sh airframe`; expect compile failure, then implement.
-- [ ] Initial values: section 2 speed curve converted to rad/s; `motor_tau_s = [0.0318, 0.0421, 0.0304, 0.0423]`; mass, inertia and geometry from `QuadParams::deadcat_7in`; `k_thrust = 1.32e-4 / (2π)²` (assumed thrust coefficient; Task 4 replaces it).
-- [ ] Add `QuadParams::from_airframe(&Airframe)`. Replace the literal mixer and hover throttle in `main.rs`. In `est_eval.rs`, derive the mixer from the scenario's plant: the default symmetric plant must still give `QUAD_X` exactly, which keeps the blessed baseline.
-- [ ] `CLAUDE.md`: remove the "north-star" paragraph and update the cascade description; the user confirmed on 2026-12-31 that it is out of date.
-- [ ] Verify baselines are unchanged; commit.
-
-`main.rs` then flies the geometry mixer, which `docs/2026-09-12-sim-direction.md` already recommends.
+Fields this plan still needs are added by the task that first uses them: `k_thrust`, speed curve and speed limits (Task 4); per-motor lag and rotor inertia (Tasks 6 and 7); linear drag (Task 14).
 
 ### Task 2: Bench check of the 8 kHz chain (user, no code)
 
@@ -137,7 +129,7 @@ The build reads the unfiltered IMU at 8 kHz into RAM (2 s = 16000 samples x 12 B
 
 ### Task 4: Thrust curve from the scale test
 
-**Files:** Modify `src/plant_capture.rs`, `src/motor_test.rs`. Create `examples/fit_thrust.rs`, `scripts/thrust-capture.sh`.
+**Files:** Modify `src/plant_capture.rs`, `src/motor_test.rs`. Create `examples/fit_thrust.rs`, `scripts/thrust-capture.sh`. Modify `src/airframe.rs`.
 
 **Produces:** a staircase profile (5 s holds, 10-40 % or up to the Q3 cap, abort on power loss) logging mean eRPM per hold; `fit_thrust(rows: &[(f32 /*Σω²*/, f32 /*N*/)]) -> (k_thrust, residual_rms)`.
 
@@ -218,16 +210,16 @@ Law: `τ_want = G_τ·ω²_f + J_r·ω̇_f(yaw) + I·(k_Ω·(Ω_r - Ω) + α_r -
 
 ### Task 10: Sim integration, tuning and gate
 
-**Files:** Modify `src/sim/harness.rs`, `src/sim/est_eval.rs`, `examples/sim_sweep.rs`, `examples/ga_tune.rs`, `examples/sim_eval.rs`.
+**Files:** Modify `src/control/stack.rs`, `src/sim/harness.rs`, `src/sim/est_eval.rs`, `examples/sim_sweep.rs`, `examples/ga_tune.rs`.
 
-**Produces:** `InnerLoop::{Pid, Indi}` in the harness and `est_eval`; airframe selection by name (`AIRFRAME=deadcat_7in`); INDI genes (`τ_target`, `k_Ω`, sync cutoff, attitude gain) in the tuner. `ga_tune` prints a `Tuning` block to paste into the airframe definition, so a fork measures its frame, runs the tuner and pastes one block.
+**Produces:** `InnerKind::Indi` and its `Tuning` block; `InnerLoop::step` extended with rotor speeds; the rotor-speed loop as an add-on for either inner option; INDI genes (`τ_target`, `k_Ω`, sync cutoff, attitude gain) in the tuner. `ga_tune` prints a `Tuning` block to paste into the airframe definition, so a fork measures its frame, runs the tuner and pastes one block.
 
-- [ ] Tune PID and INDI with the same cases, seeds and budget on the measured plant.
+- [ ] Tune PID, PID with the rotor-speed loop, and INDI with the same cases, seeds and budget on the measured plant.
 - [ ] Re-run the upset table in `mpc.rs:98-115` with the current estimator to set the roll/pitch rate limit. It found that rate limits above 80-150 °/s broke recovery from 120°.
-- [ ] **Gate.** INDI goes to firmware only if, against the equally tuned PID and with the estimator in the loop: torque-step peak and gust attitude RMS are both lower; no sweep axis stops surviving earlier; and there is no sustained oscillation at mass ±30 %, inertia ±30 %, thrust ±20 % or one motor at 75 %. If it fails, stop and report the numbers.
+- [ ] **Gate.** INDI becomes the deadcat's selected inner loop only if, against the better of the two equally tuned PID variants and with the estimator in the loop: torque-step peak and gust attitude RMS are both lower; no sweep axis stops surviving earlier; and there is no sustained oscillation at mass ±30 %, inertia ±30 %, thrust ±20 % or one motor at 75 %. If it fails, stop and report the numbers.
 - [ ] Add INDI baselines beside the existing ones; commit.
 
-### Task 11: Firmware cutover
+### Task 11: Firmware integration
 
 **Files:** Modify `src/main.rs`, `renode/checks/`, `ARCHITECTURE.md`, `PROJECT_STATUS.md`.
 
@@ -235,7 +227,7 @@ Law: `τ_want = G_τ·ω²_f + J_r·ω̇_f(yaw) + I·(k_Ω·(Ω_r - Ω) + α_r -
 - [ ] `dshot_task` sends motor stop if no command arrives for 10 ms.
 - [ ] `rate_task` reads `RAW_IMU` through a `Watch`, with the MEKF's gyro bias published separately. This is stage 2 of `docs/2026-11-10-interrupt-executor-split.md` and removes the MEKF from the rate path.
 - [ ] Convert today's `thrust` throttle to `accel_z` through the speed curve and `k_thrust`, so existing modes and the altitude controller behave as before. The attitude MPC still supplies rate setpoints at this point.
-- [ ] Remove the PID path from the firmware. Time `rate_task` with DWT and log mean and maximum once a second.
+- [ ] Keep PID selectable through `FLIGHT_TUNING`. Time `rate_task` with DWT and log mean and maximum once a second.
 - [ ] Verify: all feature builds, Renode quick suite, `flight-bringup`. **User, props off:** `missed 0`; tilting the frame by hand speeds up the low side; telemetry on all four motors.
 
 ---
@@ -257,7 +249,7 @@ impl TiltPriority { fn step(&self, r:&AttitudeRef, q:[f32;4], rate:[f32;3]) -> I
 Implements equations 14-28 of Sun et al. in NED/FRD, using the measured attitude and thrust in the feedforward. Error quaternion `q_e = q⁻¹ ⊗ q_d`, split into tilt and yaw parts. Tilt gain starts at `k_Ω/2.8`; yaw gain at one tenth of it.
 
 - [ ] Tests: `yaw_error_does_not_tilt`; `recovers_from_inverted` (180° roll, no NaN, tilt under 5° within 3 s in sim); `yaw_error_takes_short_way`; `feedforward_matches_finite_difference` (rates on a circle within 1 %); `free_fall_request_is_finite` (thrust direction held when the vector is near zero); NED direction tests.
-- [ ] Implement. Replace the attitude MPC with this law in `rate_task` at 2 kHz; Acro, AltHold and rescue levelling pass an attitude reference. Re-run the Task 10 gate, commit.
+- [ ] Implement as `AttitudeKind::TiltPriority`, run in `rate_task` at 2 kHz; the 100 Hz options stay in `OuterLoop`. Acro, AltHold and rescue levelling pass an attitude reference. Re-run the Task 10 gate, commit.
 
 ### Task 13: Reference generator and flatness position control
 
@@ -312,7 +304,7 @@ Recursive least squares on filtered increments, following Blaha et al. equations
 **Files:** Modify `src/mpc_bench.rs`, `src/main.rs`.
 
 - [ ] Bench `TrajMpc` at 10, 15, 20 and 30 steps with caps 5, 10 and 20, using states replayed from sim flights as well as random ones. **User:** run `scripts/mpc-bench.sh`.
-- [ ] Add the MPC to `navigation_task`, selected by one airframe constant that defaults to DFBC. Log solve maximum, cap hits and fallbacks.
+- [ ] Add the MPC to `navigation_task`, selected through `Tuning`, defaulting to DFBC. Log solve maximum, cap hits and fallbacks.
 
 ### Task 18: Horizon, rate and architecture sweeps
 
@@ -327,7 +319,7 @@ Staged, 8 seeds, fixed gains per stage, each finished with a holdout set:
 5. Compute delay 0, 0.5 and 1 period; motor lag error ±50 %.
 6. Mass ±30 %, inertia ±30 %, thrust ±20 %, one motor at 70-80 %.
 
-Architectures at the chosen point: DFBC+INDI, LQR+INDI, MPC+INDI, MPC+PID. Scenarios: steps, figure-eight and Split-S at 60-110 % of available thrust, gusts and turbulence, payload step, battery at 20 %, descent through prop wash.
+Architectures at the chosen point: DFBC+INDI, LQR+INDI, MPC+INDI, MPC+PID, and the existing PD + attitude MPC + PID. Scenarios: steps, figure-eight and Split-S at 60-110 % of available thrust, gusts and turbulence, payload step, battery at 20 %, descent through prop wash.
 
 - [ ] Metrics: position and heading RMSE and maximum, settling time, saturation fraction, constraint violation, solver statistics, crash rate. Run once on true state and once on the estimators.
 - [ ] Decision rule, fixed now: MPC becomes the default only for scenarios where it lowers position RMSE by at least 10 % or the crash rate, on holdout seeds, with estimators in the loop. Otherwise DFBC+INDI stays the default. Write up either result.
