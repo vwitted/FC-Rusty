@@ -298,6 +298,15 @@ d`).
     Details: `sim/ITERATIONS.md`, iteration 28. The `MEKF` line reports the
     latency (`gps_lag`).
 
+12. **In-flight identification (2027-01-01). Host-tested; not bench-tested
+    or flown. Logging only.** `control/online_id.rs` learns what each motor
+    does, and its lag, from brisk manoeuvres. The `ID x airframe` line, once a
+    second while armed and once there is evidence, gives multiples of the
+    airframe file's figures; beyond 30 % it warns. `Tuning::live_id` would let
+    INDI use them, within 30 % and at 5 % per second. It stays off until the
+    logged figures have been checked over ordinary flights and the user
+    agrees. Results: docs/2027-01-01-inner-loop-comparison.md.
+
 ## ****Alpha Complete 03-05-2026****
 
 ### post-Alpha tweaks
@@ -519,6 +528,7 @@ All host-tested (`cargo test --lib --no-default-features --target x86_64-unknown
 | Attitude MPC     | `control/mpc.rs`         | 6-state roll/pitch/yaw+rates, tinympc ADMM, 100 Hz. Option, not selected |
 | Altitude hold    | `control/altitude.rs`    | PID + hover feedforward, anti-windup, gated on PosKF.ready   |
 | Position PD      | `control/position.rs`    | Horizontal hold, world→body rotation, tilt-limited. Option, not selected |
+| Identification   | `control/online_id.rs`   | Motor effect and lag from flight, as multiples of the airframe file. Logged; live use off |
 | Force observer   | `control/force_observer.rs` | Wind, and the error of the thrust figure, from accelerometer and rotor speed. Flown in the position modes |
 | Trajectory       | `control/trajectory.rs`  | Smooth reference and flatness map, three axes. Flown in the position modes |
 | Quad-X mixer     | `control/mixer.rs`       | Airmode + no-airmode paths, phantom-thrust prevention         |

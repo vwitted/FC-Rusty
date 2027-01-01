@@ -90,6 +90,11 @@ impl RotorState {
         self.speed
     }
 
+    /// Speed each motor will settle at on its present command.
+    pub fn target(&self) -> [f32; 4] {
+        core::array::from_fn(|i| self.command[i] * self.ratio[i])
+    }
+
     /// Learned speed over expected speed, per motor.
     pub fn ratio(&self) -> [f32; 4] {
         self.ratio

@@ -45,6 +45,7 @@ pub mod control {
     pub mod mag_cal;
     pub mod mixer;
     pub mod modes;
+    pub mod online_id;
     pub mod pid;
     pub mod mpc;
     pub mod position;

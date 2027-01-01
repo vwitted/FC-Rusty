@@ -11,6 +11,8 @@
 //                      The attitude MPC takes over a second to roll 20
 //                      degrees, which hides how fast an inner loop is.
 //
+//   LIVE_ID=1          let INDI use control::online_id's estimates.
+//
 // Tunings are names from src/airframes/<frame>.rs. Two tables: named
 // conditions, and a grid of model errors. These close the loop on true
 // attitude; for the estimator in the loop, run
@@ -104,6 +106,7 @@ fn main() {
         .iter()
         .map(|n| airframes::tuning(&frame, n).unwrap_or_else(|| panic!("{}: no tuning '{n}'", frame.name)))
         .map(|mut t| {
+            t.live_id = std::env::var("LIVE_ID").is_ok();
             if let Some(kp) = std::env::var("ANGLE_KP").ok().and_then(|v| v.parse().ok()) {
                 t.stack.attitude = AttitudeKind::AngleP;
                 t.angle_p = AnglePTuning { kp, max_rate_dps: 300.0 };

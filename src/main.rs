@@ -95,6 +95,7 @@ mod control {
     pub mod mixer;
     pub mod modes;
     pub mod mpc;
+    pub mod online_id;
     pub mod pid;
     pub mod position;
     pub mod rotor;
@@ -156,6 +157,7 @@ use control::mixer::AirmodeGate;
 use control::modes::{CogGate, EntryState, FlightMode, ModeSelect, NavEvent, NavInputs, PosEstimate};
 use control::force_observer::ForceInput;
 use control::mpc::{MPC_DT, MPC_PERIOD_US};
+use control::online_id::Identified;
 use control::stack::{InnerInput, InnerKind, InnerLoop, OuterLoop, Setpoint, Tuning};
 use drivers::baro::{self, BaroSample};
 use drivers::crsf::RcChannels;
@@ -251,6 +253,9 @@ pub struct OuterLoopCommand {
     pub setpoint: Setpoint,
     pub armed: bool,
 }
+
+/// Distance of an identified multiple from 1 that is worth a warning.
+const ID_WARN: f32 = 0.3;
 
 /// `InnerLoop::thrust_fraction`, as f32 bits. control_loop writes it at
 /// 8 kHz; navigation_task's force observer reads it at 100 Hz.
@@ -3913,6 +3918,7 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
     let mut erpm_period_us = [None; 4];
     // Longest controller step in the reporting window, CPU cycles.
     let mut step_cyc_max: u32 = 0;
+    let mut cmd_armed = false;
 
     // Seeded from the first DWT read; every later dt is measured (see loop).
     let mut last_cyc = cortex_m::peripheral::DWT::cycle_count();
@@ -3968,6 +3974,31 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
                 published.saturating_sub(rate_iters),
                 step_cyc_max as f32 / (CORE_HZ / 1.0e6),
             );
+            // What flight shows of each motor, as multiples of the airframe
+            // file's figures. Only once there is evidence, which takes brisk
+            // manoeuvres; it is kept until power-off.
+            if cmd_armed {
+                let id = inner.identified();
+                if id.rejected {
+                    defmt::warn!(
+                        "ID: impossible figures, one fit dropped until power-off -- strong vibration, or an airframe file that is far out"
+                    );
+                }
+                if id.axis_s.iter().chain(&id.motor_s).any(|&s| s >= Identified::ENOUGH_S) {
+                    defmt::info!(
+                        "ID x airframe: roll {} pitch {} yaw {=f32} spin {=f32} lag {}; evidence axes {} s motors {} s; used {=bool}",
+                        id.effect[0], id.effect[1], id.effect[2][0], id.rotor_inertia, id.lag,
+                        id.axis_s, id.motor_s, FLIGHT_TUNING.live_id,
+                    );
+                    let worst = id.worst();
+                    if (worst - 1.0).abs() > ID_WARN {
+                        defmt::warn!(
+                            "ID: an estimate is {=f32} x the airframe's figure -- check props and motors, or correct the airframe file",
+                            worst,
+                        );
+                    }
+                }
+            }
             step_cyc_max = 0;
             rate_iters = 0;
             rate_window_cyc = now_cyc;
@@ -3982,6 +4013,7 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
             armed: false,
         });
 
+        cmd_armed = cmd.armed;
         let airmode = airmode_gate.update(cmd.armed, cmd.thrust, AIRMODE_ACTIVATE_THROTTLE);
 
         if cmd.armed {

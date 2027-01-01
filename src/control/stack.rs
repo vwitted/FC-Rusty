@@ -39,6 +39,7 @@ use crate::control::indi::{Indi, IndiInput, IndiTuning};
 use crate::control::mixer::{ControlDemand, Mixer, QUAD_X};
 use crate::control::modes::{nav_step, Hold, NavInputs, NavOutputs, NavState};
 use crate::control::mpc::{AttitudeMpc, MpcModel, MAX_CMD_RAD};
+use crate::control::online_id::{Applied, IdInput, Identified, OnlineId};
 use crate::control::pid::{PidGains, PidLimits, RatePidController};
 use crate::control::position::{PositionController, PositionGains};
 use crate::control::rotor::{lead, RotorState};
@@ -146,6 +147,10 @@ pub struct Tuning {
     /// Time constant the rotor-speed loop gives every motor, s. 0 is off:
     /// throttle goes to the ESCs as computed. Needs rotor telemetry.
     pub rotor_tau_s: f32,
+    /// Let INDI use what `online_id` learns in flight. Off, the estimates
+    /// are only logged. Keep it off in any set that is flown until they have
+    /// been compared with the airframe's figures over ordinary flights.
+    pub live_id: bool,
 }
 
 impl Tuning {
@@ -175,6 +180,7 @@ impl Tuning {
         },
         indi: IndiTuning::BASE,
         rotor_tau_s: 0.0,
+        live_id: false,
     };
 }
 
@@ -449,9 +455,24 @@ pub struct InnerLoop {
     rotors: RotorState,
     rotor_tau_s: f32,
     tilt: TiltTuning,
+    id: OnlineId,
+    /// `Some` when estimates are used and not only reported.
+    live: Option<Applied>,
+    /// The airframe's own motor lags, which `live` scales.
+    motor_tau: [f32; 4],
 }
 
 impl InnerLoop {
+    /// What flight has shown so far. Nothing is learned under the PID.
+    pub fn identified(&self) -> Identified {
+        self.id.estimate()
+    }
+
+    /// What the controller uses of it.
+    pub fn applied(&self) -> Applied {
+        self.live.unwrap_or(Applied::NOMINAL)
+    }
+
     /// Total thrust now over `max_thrust`, from rotor speeds.
     pub fn thrust_fraction(&self) -> f32 {
         self.rotors.speed().iter().map(|s| s * s).sum::<f32>() / 4.0
@@ -481,6 +502,9 @@ impl InnerLoop {
             rotors: RotorState::new(),
             rotor_tau_s: tuning.rotor_tau_s,
             tilt: tuning.tilt,
+            id: OnlineId::new(model),
+            live: tuning.live_id.then_some(Applied::NOMINAL),
+            motor_tau: model.motor_tau,
         }
     }
 
@@ -530,6 +554,22 @@ impl InnerLoop {
                     specific_force: x.specific_force,
                     dt: x.dt,
                 });
+                let heard = (0..4).all(|m| self.rotors.is_measured(m));
+                let usable = heard && !c.in_contact() && !c.is_saturated();
+                let observed = self.id.push(&IdInput {
+                    rate: c.synced().rate_sync,
+                    thrust: c.synced().thrust_sync,
+                    speed,
+                    target: self.rotors.target(),
+                    usable,
+                    dt: x.dt,
+                });
+                if let (Some(live), Some(length)) = (self.live.as_mut(), observed) {
+                    live.follow(&self.id.estimate(), length);
+                    c.set_effect(live.effect);
+                    self.model.motor_tau =
+                        core::array::from_fn(|m| self.motor_tau[m] * live.lag[m]);
+                }
                 let torque = c.torque();
                 let floor = self.model.speed_curve.speed(c.idle_throttle());
                 InnerOutput { motors: self.drive(want, floor), torque }
@@ -562,7 +602,10 @@ impl InnerLoop {
     pub fn reset(&mut self) {
         match &mut self.controller {
             InnerController::Pid { pid, .. } => pid.reset(),
-            InnerController::Indi(c) => c.reset(),
+            InnerController::Indi(c) => {
+                c.reset();
+                self.id.interrupt();
+            }
         }
     }
 }

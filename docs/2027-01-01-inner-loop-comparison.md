@@ -195,6 +195,35 @@ aircraft and controllers, before and after:
 
 The magnetometer figures in the sim are placeholders, not measurements.
 
+## In-flight identification
+
+`control/online_id.rs` fits each motor's angular acceleration per thrust, the
+yaw figures and each motor's lag, as multiples of the airframe file.
+Estimates are logged. Using them (`Tuning::live_id`) is off in every set, and
+a test keeps it off.
+
+`id_compare indi_flat`: 30 s of brisk rate commands, then scored. Rate error
+RMS, deg/s, over the same 54 model errors:
+
+| | logged only | used |
+|---|---|---|
+| Manoeuvring, median / worst | 47.3 / 66.7 | 48.1 / 52.7 |
+| After a torque step, median / worst | 3.14 / 6.87 | 3.12 / 3.75 |
+| Chatter %, median / worst | 0.19 / 0.24 | 0.20 / 0.37 |
+| Lost | 0 | 0 |
+
+Used, it makes an aircraft that differs from its file respond like one that
+does not. That is slower where the file overstates the inertia: manoeuvring is
+over 5 % worse in 18 of 54.
+
+- It needs manoeuvres. Rate commands of 15 deg/s are enough. `sim_sweep`,
+  `inner_compare` and `path_compare` give the same numbers with it on and off,
+  because they never excite it. They are not a test of it.
+- A hover of 60 s teaches nothing, with up to 4 deg/s of gyro noise.
+- Vibration of 5 deg/s at 30 Hz, 10 at 50 Hz, or 3 at 110 Hz does not mislead
+  it. 15 deg/s at 30 Hz can, by 20-40 %, before the fit is dropped. Used live
+  in that case the aircraft stayed under control.
+
 ## Limits
 
 - `indi` was picked from about 16 settings using the sweep and both halves of

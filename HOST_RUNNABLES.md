@@ -43,6 +43,9 @@ GA_ROBUST=1              ga_tune: add torque, vibration, telemetry, battery
 GA_DETAIL=1              with GA_EVAL: print every case's score as CSV
 ```
 
+`id_compare <tuning>` flies aircraft that differ from their airframe file and
+shows what in-flight identification finds, and the effect of using it.
+
 `path_compare <tuning>...` holds a point in wind and flies circles and
 figure-eights with the estimators in the loop. TRUTH=1 uses true state.
 

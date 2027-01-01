@@ -329,6 +329,8 @@ fn tunables() -> Tuning {
     if std::env::var("FLAT_MIXER").is_ok() {
         t.pid.geometry_mixer = false;
     }
+    // LIVE_ID=1 lets INDI use control::online_id's estimates.
+    t.live_id = std::env::var("LIVE_ID").is_ok();
     // ATTITUDE=tilt flies the tilt-prioritised law.
     if let Ok(v) = std::env::var("ATTITUDE") {
         t.stack.attitude = match v.as_str() {

@@ -281,10 +281,13 @@ Implements equations 14-28 of Sun et al. in NED/FRD, using the measured attitude
 
 Recursive least squares on filtered increments, following Blaha et al. equations 10-16: speed curve and lag per motor; roll, pitch and yaw effectiveness per motor. Slow forgetting (5 s), covariance limit, and updates only when excited. The same code runs offline on blackbox logs.
 
-- [ ] Tests: `recovers_effectiveness` (within 15 % on a manoeuvring sim flight); `hover_does_not_drift` (60 s, under 2 % change); `bad_telemetry_is_ignored`.
-- [ ] Log estimates at 1 Hz and warn beyond ±30 % of the airframe values. This is the default.
-- [ ] Live use as a `Tuning` option, off in every shipped set. Limits: ±30 % of the airframe values, slew 5 % per second, freeze on bad telemetry, saturation or ground contact. Repeat the Task 10 gate with it on.
+- [x] Tests: `recovers_effectiveness` (within 15 % on a manoeuvring sim flight); `hover_does_not_drift` (60 s, under 2 % change); `bad_telemetry_is_ignored`.
+- [x] Log estimates at 1 Hz and warn beyond ±30 % of the airframe values. This is the default.
+- [x] Live use as a `Tuning` option, off in every shipped set. Limits: ±30 % of the airframe values, slew 5 % per second, freeze on bad telemetry, saturation or ground contact. Repeat the Task 10 gate with it on.
 - [ ] Do not turn it on by default until logged estimates have been compared with the airframe values over normal flights, and the user agrees.
+- [x] The Task 10 comparisons never excite it, so `examples/id_compare.rs` is the gate for live use: worst response after a torque step 6.87 to 3.75 °/s, none lost.
+- [x] Changed from the design: yaw has one figure for all motors, because yaw commands move them together. The speed curve is left to `RotorState`, which already learns each motor's ratio.
+- [ ] Offline use on blackbox logs. 200 Hz aliases vibration; needs Task 5.
 
 ### Task 15a: Estimator in sustained turns
 

@@ -3,6 +3,7 @@
 //   cargo run --release --example path_compare --no-default-features \
 //        --target <host triple> -- <tuning>...
 //   PLANT=<airframe>   default deadcat_7in
+//   LIVE_ID=1          let INDI use control::online_id's estimates
 //   FLAT_KP, FLAT_KD   horizontal gains of the flatness option
 //   FLAT_OBSERVER      smoothing of its force observer, s; 0 is off
 //   FLAT_KPZ, FLAT_KDZ, FLAT_KIZ    vertical
@@ -38,6 +39,7 @@ fn main() {
         .iter()
         .map(|n| airframes::tuning(&frame, n).unwrap_or_else(|| panic!("no tuning '{n}'")))
         .map(|mut t| {
+            t.live_id = std::env::var("LIVE_ID").is_ok();
             let f = &mut t.flat;
             f.kp = [env("FLAT_KP").unwrap_or(f.kp[0]), env("FLAT_KPZ").unwrap_or(f.kp[1])];
             f.kd = [env("FLAT_KD").unwrap_or(f.kd[0]), env("FLAT_KDZ").unwrap_or(f.kd[1])];

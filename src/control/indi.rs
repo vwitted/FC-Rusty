@@ -23,7 +23,7 @@
 
 use crate::airframe::{Airframe, GRAVITY};
 use crate::control::allocation::allocate;
-use crate::control::sync_filter::{SyncConfig, SyncFilter};
+use crate::control::sync_filter::{SyncConfig, SyncFilter, Synced};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IndiTuning {
@@ -145,6 +145,10 @@ pub struct Indi {
     /// Integral term, as an offset on the rate error, rad/s.
     integral: [f32; 3],
     saturated: bool,
+    /// Multiples of the airframe's torques in use (`online_id`). All 1
+    /// unless live identification is on.
+    effect: [[f32; 4]; 3],
+    synced: Synced,
 }
 
 /// Bound on the integral term, rad/s (57 deg/s).
@@ -190,7 +194,23 @@ impl Indi {
             torque: [0.0; 3],
             integral: [0.0; 3],
             saturated: false,
+            effect: [[1.0; 4]; 3],
+            synced: Synced::default(),
         }
+    }
+
+    /// Use these multiples of the airframe's torques from now on.
+    pub fn set_effect(&mut self, effect: [[f32; 4]; 3]) {
+        self.effect = effect;
+    }
+
+    /// The filtered signals of the last sample.
+    pub fn synced(&self) -> &Synced {
+        &self.synced
+    }
+
+    pub fn is_saturated(&self) -> bool {
+        self.saturated
     }
 
     /// Start as if already flying. For sim runs that begin in the air.
@@ -214,6 +234,7 @@ impl Indi {
     /// One gyro sample. Returns the rotor speeds to hold.
     pub fn step(&mut self, x: &IndiInput) -> [f32; 4] {
         let s = self.filter.push(x.rate, &x.speed);
+        self.synced = s;
         self.elapsed += x.dt;
         let lift: f32 = (0..4).map(|m| self.g[0][m] * x.speed[m] * x.speed[m]).sum();
         let contact = self.contact.update(self.model.mass * GRAVITY, lift, x);
@@ -230,7 +251,7 @@ impl Indi {
         self.u.map(libm::sqrtf)
     }
 
-    fn control(&mut self, x: &IndiInput, s: &crate::control::sync_filter::Synced, contact: bool) {
+    fn control(&mut self, x: &IndiInput, s: &Synced, contact: bool) {
         let t = &self.tuning;
         let floor = {
             let f = self.model.speed_curve.speed(t.idle_throttle);
@@ -241,13 +262,20 @@ impl Indi {
             self.model.spin_sign(m) * self.model.rotor_inertia * self.model.max_speed
         });
 
+        let mut g = self.g;
+        for axis in 0..3 {
+            for m in 0..4 {
+                g[axis + 1][m] *= self.effect[axis][m];
+            }
+        }
+
         // Torque the rotors are making, on the filters' time base. Zero in
         // contact, which leaves a plain proportional law.
         let mut made = [0.0f32; 3];
         let mut accel = [0.0f32; 3];
         if !contact && self.have_last && self.elapsed > 0.0 {
             for axis in 0..3 {
-                made[axis] = (0..4).map(|m| self.g[axis + 1][m] * s.thrust_sync[m]).sum();
+                made[axis] = (0..4).map(|m| g[axis + 1][m] * s.thrust_sync[m]).sum();
                 accel[axis] = (s.rate_sync[axis] - self.last_rate[axis]) / self.elapsed;
             }
             for m in 0..4 {
@@ -275,7 +303,6 @@ impl Indi {
         // A commanded change in speed also yaws the frame while it happens:
         // spin_up·(w_cmd - w)/tau. Linearised about the present speed it is
         // one more term per motor in the yaw row.
-        let mut g = self.g;
         let mut rhs = [x.thrust, want[0], want[1], want[2]];
         for m in 0..4 {
             let speed = libm::sqrtf((x.speed[m] * x.speed[m]).max(floor));
