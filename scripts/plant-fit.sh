@@ -6,8 +6,8 @@
 #   POLE_PAIRS=6 scripts/plant-fit.sh capture.log
 #
 # `capture.log` is whatever defmt-print emitted while the board dumped its
-# capture -- either the bench profile (scripts/plant-capture.sh) or a
-# flight blackbox dump (scripts/blackbox-dump.sh). Lines that are not
+# capture (scripts/plant-capture.sh). For a flight, use
+# scripts/flight-log.sh. Lines that are not
 # samples are ignored, so piping a whole session in is fine.
 #
 # Exists because the invocation is not guessable. Examples are HOST

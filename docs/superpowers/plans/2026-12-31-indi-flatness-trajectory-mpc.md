@@ -145,8 +145,9 @@ This removes the need to settle the 100 N question: INDI uses thrust per speed s
 
 Record grows to 64 bytes (two flash words): existing fields plus body acceleration, quaternion, rate setpoint, commanded rotor speeds, force estimate and flags. At 200 Hz the 896 KB region holds 71 s instead of 143 s.
 
-- [ ] Tests: `v2_round_trips`; `blank_detection_still_works`; `append_index_with_64_byte_records`; `duration_is_71_s`.
-- [ ] Implement. Fields not produced yet are written as zero. Commit. Bank 2 must be erased with `blackbox-dump` before first use.
+- [x] Tests: `v2_round_trips`; `blank_detection_still_works`; `append_index_with_64_byte_records`; `duration_is_71_s`.
+- [x] Implemented 2027-01-01 as `src/flight_log.rs` and `examples/flight_log.rs`; `plant_log` stays the bench format. Changed from the design: filtered rate and thrust replace raw gyro, so that vibration does not fold into a 200 Hz log. Velocity and height replace the force estimate, which can be worked out from them.
+- [ ] **User:** run the dump build once to erase bank 2, then record. Check `missed` while recording.
 
 ---
 
@@ -287,7 +288,7 @@ Recursive least squares on filtered increments, following Blaha et al. equations
 - [ ] Do not turn it on by default until logged estimates have been compared with the airframe values over normal flights, and the user agrees.
 - [x] The Task 10 comparisons never excite it, so `examples/id_compare.rs` is the gate for live use: worst response after a torque step 6.87 to 3.75 °/s, none lost.
 - [x] Changed from the design: yaw has one figure for all motors, because yaw commands move them together. The speed curve is left to `RotorState`, which already learns each motor's ratio.
-- [ ] Offline use on blackbox logs. 200 Hz aliases vibration; needs Task 5.
+- [x] Offline use on blackbox logs: `examples/flight_log.rs` (Task 5).
 
 ### Task 15a: Estimator in sustained turns
 

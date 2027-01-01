@@ -19,7 +19,9 @@
 #   2. capture the defmt output, e.g.
 #        <your serial reader> | defmt-print -e \
 #          target/thumbv7em-none-eabihf/release/fc-firmware | tee flight.log
-#   3. scripts/plant-fit.sh flight.log
+#   3. scripts/flight-log.sh flight.log
+#      (a log in the older 32-byte format prints PLANT lines instead:
+#      scripts/plant-fit.sh)
 #   4. scripts/blackbox-record.sh        (back to a flying build)
 #
 # The erase happens as the LAST act, after defmt::flush(), so the log is
@@ -40,7 +42,7 @@ cd "$(dirname "$0")/.."
 echo "==> blackbox DUMP build (does not fly; dumps, erases, halts)"
 echo
 echo "    After flashing, capture the defmt stream and then run:"
-echo "      scripts/plant-fit.sh <log>"
+echo "      scripts/flight-log.sh <log>"
 echo "    Do not power-cycle mid-dump; the erase is last but the data is"
 echo "    only yours once it is off the wire."
 echo

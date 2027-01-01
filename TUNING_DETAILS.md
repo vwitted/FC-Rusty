@@ -19,8 +19,16 @@ scripts/blackbox-dump.sh              # RUN THIS FIRST on a new board: bank 2
                                       # are undefined until it has been.
 scripts/blackbox-record.sh            # then fly this
 scripts/blackbox-dump.sh              # then read it back, and it erases
-scripts/plant-fit.sh flight.log
+scripts/flight-log.sh flight.log      # state of the log, and what the flight
+                                      # shows of each motor against the airframe
+                                      # file; --csv for the decoded records
 ```
+
+The flight log is 200 records a second from the first throttle-up after
+arming, 71 s in all, and survives power-off. Several flights append until it
+is full. Its format is `src/flight_log.rs`. To learn about the motors it needs
+some brisk movement: stick inputs of 15 deg/s and up, on every axis.
+`scripts/flight-log.sh --simulate` makes a log to try the tool on.
 
 The capture repeats `PLANT_RUNS` times (1-50, default 10). Each dump
 leaves the ESCs disarmed, so every later run re-arms them behind a 3 s
@@ -44,7 +52,7 @@ exported, so `PROFILE=1 scripts/flash-motor-test.sh` reached cargo as
 `PROFILE=release` and silently turned the capture off.
 
 Flashing needs `dfu-util` and `lsusb`, so it is a Debian job; only
-`plant-fit` has a `.cmd` twin.
+`plant-fit` and `flight-log` have a `.cmd` twin.
 
 ---
 

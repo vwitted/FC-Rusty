@@ -218,8 +218,9 @@ d`).
    at 6553.6 Hz. Filter cutoffs, the accel-update rate, blackbox decimation
    and the telemetry window move 1.22x toward their design values, and CPU
    load rises by the same factor.
-   Still stalls the fast loop: blackbox flash writes, because embassy-stm32
-   programs flash inside a critical section. Verify on the bench with
+   Corrected 2027-01-01: blackbox flash writes do not mask interrupts. The
+   call used, `Flash::blocking_write` in embassy-stm32 0.4.0, goes through
+   `write_chunk_unlocked`. Verify on the bench with
    `control loop N Hz measured ... missed M` and `MEKF ... (missed M)`, with
    MPC on and off and while the blackbox records. Record and next stage:
    docs/2026-11-10-interrupt-executor-split.md.
@@ -306,6 +307,15 @@ d`).
     INDI use them, within 30 % and at 5 % per second. It stays off until the
     logged figures have been checked over ordinary flights and the user
     agrees. Results: docs/2027-01-01-inner-loop-comparison.md.
+
+13. **Blackbox format 2 (2027-01-01). Host-tested; not run on hardware.**
+    64-byte records (`src/flight_log.rs`) at 200 Hz, 71 s, from the first
+    throttle-up. They hold INDI's filtered rate and thrust in place of raw
+    gyro, which folded vibration into the log, and add acceleration,
+    attitude, velocity, rate setpoint and status. `scripts/flight-log.sh`
+    reads a dump and compares the motors with the airframe file. A bank
+    still holding the 32-byte format is not written to until the dump build
+    has read and erased it.
 
 ## ****Alpha Complete 03-05-2026****
 
@@ -634,9 +644,8 @@ dual FPU. Ideas ordered by payoff/risk ratio:
 
 ### Blackbox logging
 
-Record ~200 Hz flight data to onboard flash. Key fields: IMU raw+fused,
-RC input, control demands, motor outputs, MPC solve time, GPS fix
-quality. Format could be Betaflight-compatible or custom.
+Done: see item 13 above. Not recorded: RC input, flight mode, GPS fix
+quality, raw gyro.
 
 ### Current sensing
 

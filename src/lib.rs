@@ -59,6 +59,7 @@ pub mod control {
 // fit that turns one into Airframe figures. Both pure and host-tested; the
 // capture that produces the data lives in the motor-test firmware.
 pub mod blackbox;
+pub mod flight_log;
 pub mod plant_capture;
 pub mod plant_fit;
 pub mod plant_log;

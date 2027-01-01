@@ -31,15 +31,18 @@
 //! flight to keep the end is the wrong trade for identifying a plant
 //! model -- the interesting transients are at the start.
 //!
-//! Erased flash reads as 0xFF, and `PlantSample::encode` leaves its
-//! reserved bytes at 0x00, so "never written" and "written" are
-//! distinguishable with no separate index.
+//! Erased flash reads as 0xFF, and the last byte of a record is its format
+//! number, so "never written" and "written" are distinguishable with no
+//! separate index.
+//!
+//! Programming does not mask interrupts: `Flash::blocking_write` in
+//! embassy-stm32 0.4.0 uses `write_chunk_unlocked`. Only the per-region API
+//! (`into_blocking_regions`) takes a critical section. The writing task
+//! waits; the interrupt executor does not. Not yet confirmed on the bench.
 //!
 //! Everything here except the `hw` module is pure and host-tested.
 
-// PlantSample is only needed by the hardware half and the tests; a
-// host build without `firmware` has neither, so it is imported there.
-use crate::plant_log::RECORD_LEN;
+use crate::flight_log::RECORD_LEN;
 
 /// Flash-relative offset of the log region: bank 2 base, 0x08100000 minus
 /// FLASH_BASE 0x08000000. Matches `BLACKBOX` in memory.x.
@@ -60,10 +63,9 @@ pub const CAPACITY: usize = (LEN as usize) / RECORD_LEN;
 
 /// Default logging rate, Hz.
 ///
-/// The control loop runs at 8 kHz; logging every iteration would fill the
-/// region in 3.6 seconds. 200 Hz gives 143 s of flight, and the airframe
-/// dynamics being identified -- rotational inertia, drag -- are all well
-/// under 20 Hz, so this is oversampled by an order of magnitude already.
+/// 71 s of flight, counted from the first throttle-up after arming. The
+/// matched signals in a record are low-passed at 40 Hz or less, so 200 Hz
+/// holds them; 100 Hz would double the time and would not.
 pub const DEFAULT_RATE_HZ: u32 = 200;
 
 /// Seconds of log the region holds at a given rate.
@@ -73,10 +75,9 @@ pub const fn duration_s(rate_hz: u32) -> u32 {
 
 /// True if this record has never been written.
 ///
-/// Erased flash is all-ones. A written record cannot be all-ones because
-/// `PlantSample::encode` zeroes its reserved tail, so this needs no
-/// separate written-flag and no CRC.
-pub fn is_blank(record: &[u8; RECORD_LEN]) -> bool {
+/// Erased flash is all-ones. A written record cannot be all-ones because of
+/// its format number, so this needs no separate written-flag and no CRC.
+pub fn is_blank(record: &[u8]) -> bool {
     record.iter().all(|&b| b == 0xFF)
 }
 
@@ -85,13 +86,13 @@ pub fn is_blank(record: &[u8; RECORD_LEN]) -> bool {
 /// Binary search, not a linear scan. The log is append-only, so written
 /// records are a strict PREFIX of the region -- which is exactly the
 /// property a binary search needs. That turns a full-region scan of
-/// 28672 reads into about 15, which matters because this runs at boot
+/// 14336 reads into about 14, which matters because this runs at boot
 /// before anything else can happen.
 ///
-/// Returns `CAPACITY` when the log is full.
-pub fn find_append_index<F>(mut read: F) -> usize
+/// `capacity` is in records of `L` bytes. Returns it when the log is full.
+pub fn find_append_index<const L: usize, F>(capacity: usize, mut read: F) -> usize
 where
-    F: FnMut(usize) -> [u8; RECORD_LEN],
+    F: FnMut(usize) -> [u8; L],
 {
     // Invariant: everything below `lo` is written, everything at or above
     // `hi` is blank. Start by establishing the ends.
@@ -99,9 +100,9 @@ where
         return 0;
     }
     let mut lo = 0usize; // known written
-    let mut hi = CAPACITY; // known blank (or the end)
-    if !is_blank(&read(CAPACITY - 1)) {
-        return CAPACITY;
+    let mut hi = capacity; // known blank (or the end)
+    if !is_blank(&read(capacity - 1)) {
+        return capacity;
     }
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
@@ -137,7 +138,8 @@ pub use hw::Blackbox;
 #[cfg(feature = "firmware")]
 mod hw {
     use super::*;
-    use crate::plant_log::PlantSample;
+    use crate::flight_log::{FlightSample, VERSION};
+    use crate::plant_log::{self, PlantSample};
     use embassy_stm32::flash::{Blocking, Flash};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +153,9 @@ mod hw {
 
     pub struct Blackbox {
         next: usize,
+        /// The region holds a log in the 32-byte format. Nothing is added to
+        /// it, and `next` counts its records.
+        old: bool,
     }
 
     impl Blackbox {
@@ -161,13 +166,26 @@ mod hw {
         /// moment you power-cycled to fetch it, which is the single
         /// easiest way to make a blackbox useless.
         pub fn open(flash: &mut Flash<'static, Blocking>) -> Self {
-            let next = find_append_index(|i| {
-                let mut buf = [0xFFu8; RECORD_LEN];
-                // A failed read reads as blank, which stops the search
-                // early and costs log space rather than corrupting a log.
-                let _ = flash.blocking_read(record_offset(i), &mut buf);
+            // A failed read reads as blank, which stops the search early and
+            // costs log space rather than corrupting a log.
+            fn read<const L: usize>(flash: &mut Flash<'static, Blocking>, i: usize) -> [u8; L] {
+                let mut buf = [0xFFu8; L];
+                let _ = flash.blocking_read(OFFSET + (i * L) as u32, &mut buf);
                 buf
-            });
+            }
+            let first: [u8; RECORD_LEN] = read(flash, 0);
+            if !is_blank(&first) && first[RECORD_LEN - 1] != VERSION {
+                let next = find_append_index::<{ plant_log::RECORD_LEN }, _>(
+                    LEN as usize / plant_log::RECORD_LEN,
+                    |i| read(flash, i),
+                );
+                defmt::warn!(
+                    "blackbox: holds {=usize} records of an older format, NOT RECORDING. Run the dump build, which reads and erases them",
+                    next,
+                );
+                return Self { next, old: true };
+            }
+            let next = find_append_index::<RECORD_LEN, _>(CAPACITY, |i| read(flash, i));
             defmt::info!(
                 "blackbox: {=usize}/{=usize} records used ({=u32} s at {=u32} Hz remain)",
                 next,
@@ -175,7 +193,11 @@ mod hw {
                 (CAPACITY - next) as u32 / DEFAULT_RATE_HZ,
                 DEFAULT_RATE_HZ,
             );
-            Self { next }
+            Self { next, old: false }
+        }
+
+        pub fn is_old_format(&self) -> bool {
+            self.old
         }
 
         pub fn used(&self) -> usize {
@@ -183,7 +205,7 @@ mod hw {
         }
 
         pub fn is_full(&self) -> bool {
-            self.next >= CAPACITY
+            self.old || self.next >= CAPACITY
         }
 
         /// Erase the whole region. Seconds of blocking work -- disarmed
@@ -197,6 +219,7 @@ mod hw {
                 .blocking_erase(OFFSET, OFFSET + LEN)
                 .map_err(|_| BlackboxError::Erase)?;
             self.next = 0;
+            self.old = false;
             defmt::info!("blackbox: erased");
             Ok(())
         }
@@ -205,7 +228,7 @@ mod hw {
         pub fn append(
             &mut self,
             flash: &mut Flash<'static, Blocking>,
-            s: &PlantSample,
+            s: &FlightSample,
         ) -> Result<(), BlackboxError> {
             if self.is_full() {
                 return Err(BlackboxError::Full);
@@ -218,14 +241,29 @@ mod hw {
             Ok(())
         }
 
+        /// A record as stored. The dump sends these bytes, and the host
+        /// decodes them with the same code.
         pub fn read(
             &self,
             flash: &mut Flash<'static, Blocking>,
             index: usize,
-        ) -> Result<PlantSample, BlackboxError> {
+        ) -> Result<[u8; RECORD_LEN], BlackboxError> {
             let mut buf = [0u8; RECORD_LEN];
             flash
                 .blocking_read(record_offset(index), &mut buf)
+                .map_err(|_| BlackboxError::Read)?;
+            Ok(buf)
+        }
+
+        /// A record of a log in the 32-byte format.
+        pub fn read_old(
+            &self,
+            flash: &mut Flash<'static, Blocking>,
+            index: usize,
+        ) -> Result<PlantSample, BlackboxError> {
+            let mut buf = [0u8; plant_log::RECORD_LEN];
+            flash
+                .blocking_read(OFFSET + (index * plant_log::RECORD_LEN) as u32, &mut buf)
                 .map_err(|_| BlackboxError::Read)?;
             Ok(PlantSample::decode(&buf))
         }
@@ -235,6 +273,7 @@ mod hw {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flight_log::{FlightSample, VERSION};
     use crate::plant_log::PlantSample;
 
     fn blank() -> [u8; RECORD_LEN] {
@@ -242,7 +281,7 @@ mod tests {
     }
 
     fn written(t: u32) -> [u8; RECORD_LEN] {
-        PlantSample { t_ms: t, ..PlantSample::default() }.encode()
+        FlightSample { t_ms: t, ..FlightSample::default() }.encode()
     }
 
     #[test]
@@ -265,14 +304,12 @@ mod tests {
         // the very end of a flight.
         assert_eq!(LEN % SECTOR_LEN, 0);
         assert_eq!(LEN as usize % RECORD_LEN, 0);
-        assert_eq!(CAPACITY, 28_672);
+        assert_eq!(CAPACITY, 14_336);
     }
 
     #[test]
     fn capacity_is_a_useful_flight_length() {
-        // If this ever drops below a couple of minutes the rate is wrong,
-        // not the region.
-        assert!(duration_s(DEFAULT_RATE_HZ) >= 120, "{} s", duration_s(DEFAULT_RATE_HZ));
+        assert_eq!(duration_s(DEFAULT_RATE_HZ), 71);
     }
 
     #[test]
@@ -287,12 +324,12 @@ mod tests {
 
     #[test]
     fn append_index_on_an_empty_log_is_zero() {
-        assert_eq!(find_append_index(|_| blank()), 0);
+        assert_eq!(find_append_index(CAPACITY, |_| blank()), 0);
     }
 
     #[test]
     fn append_index_on_a_full_log_is_capacity() {
-        assert_eq!(find_append_index(|i| written(i as u32)), CAPACITY);
+        assert_eq!(find_append_index(CAPACITY, |i| written(i as u32)), CAPACITY);
     }
 
     #[test]
@@ -300,18 +337,18 @@ mod tests {
         // Every power of two either side of a boundary, because a binary
         // search that is off by one still looks plausible on most inputs.
         for used in [1usize, 2, 3, 100, 4095, 4096, 4097, CAPACITY - 1] {
-            let got = find_append_index(|i| if i < used { written(i as u32) } else { blank() });
+            let got = find_append_index(CAPACITY, |i| if i < used { written(i as u32) } else { blank() });
             assert_eq!(got, used, "boundary at {used}");
         }
     }
 
     #[test]
     fn append_index_reads_few_records() {
-        // The point of the binary search. A linear scan would be 28672
+        // The point of the binary search. A linear scan would be 14336
         // reads at boot; this must be logarithmic.
         let mut reads = 0usize;
-        let used = 20_000;
-        find_append_index(|i| {
+        let used = 10_000;
+        find_append_index(CAPACITY, |i| {
             reads += 1;
             if i < used { written(i as u32) } else { blank() }
         });
@@ -335,5 +372,21 @@ mod tests {
         // logs nothing, both silent.
         assert_eq!(decimation(200, 8000), 1);
         assert_eq!(decimation(8000, 0), 1);
+    }
+
+    /// A region written by the 32-byte format must be seen as such, whether
+    /// it holds one record or many.
+    #[test]
+    fn an_older_log_is_recognised() {
+        let old = PlantSample { t_ms: 5, ..PlantSample::default() }.encode();
+        let mut two = [0u8; RECORD_LEN];
+        two[..32].copy_from_slice(&old);
+        two[32..].copy_from_slice(&old);
+        let mut one = blank();
+        one[..32].copy_from_slice(&old);
+        for first in [one, two] {
+            assert!(!is_blank(&first) && first[RECORD_LEN - 1] != VERSION);
+        }
+        assert_eq!(written(5)[RECORD_LEN - 1], VERSION);
     }
 }

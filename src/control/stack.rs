@@ -43,6 +43,7 @@ use crate::control::online_id::{Applied, IdInput, Identified, OnlineId};
 use crate::control::pid::{PidGains, PidLimits, RatePidController};
 use crate::control::position::{PositionController, PositionGains};
 use crate::control::rotor::{lead, RotorState};
+use crate::flight_log::{flag, InnerRecord};
 use crate::control::trajectory::{FlatPosition, FlatTuning, PosRef};
 
 const DEG2RAD: f32 = core::f32::consts::PI / 180.0;
@@ -460,12 +461,19 @@ pub struct InnerLoop {
     live: Option<Applied>,
     /// The airframe's own motor lags, which `live` scales.
     motor_tau: [f32; 4],
+    record: InnerRecord,
 }
 
 impl InnerLoop {
     /// What flight has shown so far. Nothing is learned under the PID.
     pub fn identified(&self) -> Identified {
         self.id.estimate()
+    }
+
+    /// The last step, for the flight log. Without INDI there is no matched
+    /// pair, and those fields stay zero.
+    pub fn record(&self) -> &InnerRecord {
+        &self.record
     }
 
     /// What the controller uses of it.
@@ -505,6 +513,7 @@ impl InnerLoop {
             id: OnlineId::new(model),
             live: tuning.live_id.then_some(Applied::NOMINAL),
             motor_tau: model.motor_tau,
+            record: InnerRecord::default(),
         }
     }
 
@@ -522,6 +531,14 @@ impl InnerLoop {
         let rate_sp_dps = match &x.setpoint {
             Setpoint::Rate(r) => *r,
             Setpoint::Attitude(t) => self.tilt.rates(t, x.attitude).map(|r| r * RAD2DEG),
+        };
+        self.record = InnerRecord {
+            speed,
+            rate_sp: rate_sp_dps,
+            flags: (0..4)
+                .filter(|&m| self.rotors.is_measured(m))
+                .fold(0, |f, m| f | flag::HEARD << m),
+            ..InnerRecord::default()
         };
         match &mut self.controller {
             InnerController::Pid { pid, mixer } => {
@@ -556,6 +573,17 @@ impl InnerLoop {
                 });
                 let heard = (0..4).all(|m| self.rotors.is_measured(m));
                 let usable = heard && !c.in_contact() && !c.is_saturated();
+                self.record.thrust_sync = c.synced().thrust_sync;
+                self.record.rate_sync = c.synced().rate_sync.map(|r| r * RAD2DEG);
+                for (bit, on) in [
+                    (flag::USABLE, usable),
+                    (flag::CONTACT, c.in_contact()),
+                    (flag::SATURATED, c.is_saturated()),
+                ] {
+                    if on {
+                        self.record.flags |= bit;
+                    }
+                }
                 let observed = self.id.push(&IdInput {
                     rate: c.synced().rate_sync,
                     thrust: c.synced().thrust_sync,

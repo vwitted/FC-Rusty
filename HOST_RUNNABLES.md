@@ -43,6 +43,8 @@ GA_ROBUST=1              ga_tune: add torque, vibration, telemetry, battery
 GA_DETAIL=1              with GA_EVAL: print every case's score as CSV
 ```
 
+`flight_log <dump>` (`scripts/flight-log.sh`) reads a blackbox dump.
+
 `id_compare <tuning>` flies aircraft that differ from their airframe file and
 shows what in-flight identification finds, and the effect of using it.
 

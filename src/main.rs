@@ -108,6 +108,7 @@ mod airframe;
 mod airframes;
 mod attitude_mekf;
 mod estimation;
+mod flight_log;
 mod gps_accel;
 mod gps_latency;
 mod imu_filter;
@@ -135,7 +136,8 @@ compile_error!("motor-test and mpc-bench each provide main(); enable one");
 #[cfg(feature = "motor-test")]
 mod plant_capture;
 // The record format is shared by the bench capture and the flight
-// blackbox, so it is linked by whichever of them is enabled.
+// blackbox, which still reads logs in it, so it is linked by whichever of
+// them is enabled.
 #[cfg(any(feature = "motor-test", feature = "blackbox", feature = "blackbox-dump"))]
 mod plant_log;
 #[cfg(any(feature = "blackbox", feature = "blackbox-dump"))]
@@ -252,6 +254,9 @@ pub struct OuterLoopCommand {
     pub thrust: f32,
     pub setpoint: Setpoint,
     pub armed: bool,
+    /// For the flight log: velocity NED, m/s, height, m, and whether GPS is
+    /// fresh.
+    pub motion: ([f32; 3], f32, bool),
 }
 
 /// Distance of an identified multiple from 1 that is worth a warning.
@@ -419,15 +424,15 @@ static GPS_SIGNATURE: Signal<CriticalSectionRawMutex, persist::record::GpsSignat
 /// dropping samples, because a log with invisible holes in it fits a
 /// wrong model just as confidently as a complete one.
 ///
-/// 256 records is 8 KB, half a second of buffer at the default 200 Hz.
-/// Flash programs a 32-byte word in ~90 us, so the drain is ~350 KB/s
-/// against 6.4 KB/s of inflow; the margin is for erase-induced stalls
-/// elsewhere, not for steady state.
+/// 128 records is 8 KB, 0.64 s of buffer at the default 200 Hz. Flash
+/// programs a 32-byte word in ~90 us, so the drain is ~350 KB/s against
+/// 12.8 KB/s of inflow; the margin is for erase-induced stalls elsewhere,
+/// not for steady state.
 #[cfg(feature = "blackbox")]
 static BLACKBOX_LOG: embassy_sync::channel::Channel<
     CriticalSectionRawMutex,
-    plant_log::PlantSample,
-    256,
+    flight_log::FlightSample,
+    128,
 > = embassy_sync::channel::Channel::new();
 
 /// Samples the control loop could not hand over because the channel was
@@ -461,9 +466,10 @@ static CAL_LED: Watch<CriticalSectionRawMutex, CalLed, 2> = Watch::new();
 /// (`Config::dma_interrupt_priority`, default P0) and the TIM5 time
 /// driver (never set, so P0) at P0, which satisfies that.
 ///
-/// Not a fix for code that masks ALL interrupts: flash programming and
-/// erase run inside `critical_section::with` in embassy-stm32, so a
-/// blackbox write still stalls this executor for the write's duration.
+/// Flash programming and erase hold up only the task that asked for them:
+/// `Flash::blocking_write` and `blocking_erase` in embassy-stm32 0.4.0 use
+/// the unlocked calls, and bank 2 is written while code runs from bank 1.
+/// The per-region API, which this firmware does not use, masks interrupts.
 #[cfg(not(any(feature = "motor-test", feature = "mpc-bench")))]
 static EXECUTOR_FAST: InterruptExecutor = InterruptExecutor::new();
 
@@ -643,10 +649,10 @@ async fn main(spawner: Spawner) {
         let used = bb.used();
         if used == 0 {
             defmt::info!("blackbox: empty — nothing to dump");
-        } else {
+        } else if bb.is_old_format() {
             defmt::info!("PLANT_HEADER,{=str}", plant_log::CSV_HEADER);
             for i in 0..used {
-                match bb.read(&mut cfg_flash, i) {
+                match bb.read_old(&mut cfg_flash, i) {
                     Ok(s) => defmt::info!(
                         "PLANT,{=u32},{=u16},{=u16},{=u16},{=u16},{=u16},{=u16},{=u16},{=u16},{=i16},{=i16},{=i16}",
                         s.t_ms,
@@ -658,6 +664,15 @@ async fn main(spawner: Spawner) {
                 }
             }
             defmt::info!("PLANT_END ({=usize} records)", used);
+        } else {
+            // Raw bytes: the host decodes them with flight_log::parse_line.
+            for i in 0..used {
+                match bb.read(&mut cfg_flash, i) {
+                    Ok(b) => defmt::info!("FLIGHT,{=[u8; 64]:02x}", b),
+                    Err(e) => defmt::error!("blackbox: read failed at {=usize}: {:?}", i, e),
+                }
+            }
+            defmt::info!("FLIGHT_END ({=usize} records)", used);
         }
 
         // Erase only after the dump has been fully transmitted. flush()
@@ -1237,7 +1252,7 @@ async fn persist_task(
                     save(&mut flash, &stored, "CAL");
                 }
                 Either::Second(saved) => {
-                    // The erase masks interrupts: never while armed.
+                    // The erase takes seconds: never while armed.
                     if ARMED_FLAG.load(core::sync::atomic::Ordering::Relaxed) {
                         defmt::warn!("persist: GPS latency save skipped (armed)");
                     } else {
@@ -1256,7 +1271,7 @@ async fn persist_task(
                     save(&mut flash, &stored, "CAL");
                 }
                 Either3::Second(saved) => {
-                    // The erase masks interrupts: never while armed.
+                    // The erase takes seconds: never while armed.
                     if ARMED_FLAG.load(core::sync::atomic::Ordering::Relaxed) {
                         defmt::warn!("persist: GPS latency save skipped (armed)");
                     } else {
@@ -3819,6 +3834,9 @@ async fn navigation_task() {
                 thrust: outer.thrust(),
                 setpoint,
                 armed: true,
+                motion: last_pos_est.map_or(([0.0; 3], 0.0, false), |e| {
+                    (e.velocity_ned, e.altitude_up, e.gps_fresh)
+                }),
             });
         } else {
             // Disarmed — zero everything, reset controllers
@@ -3828,6 +3846,7 @@ async fn navigation_task() {
                 thrust: 0.0,
                 setpoint: Setpoint::Rate([0.0; 3]),
                 armed: false,
+                motion: ([0.0; 3], 0.0, false),
             });
         }
 
@@ -3890,12 +3909,9 @@ async fn navigation_task() {
 // Reads the latest target rates and thrust from the outer loop, runs
 // the rate PID, and pushes commands to the ESCs via DShot.
 
-/// Control-loop frames between blackbox samples.
-///
-/// Derived from the loop rate rather than restated, so changing one does
-/// not silently change the logged rate. Counted against `telem_frames`,
-/// which is already incrementing once per frame -- a second counter would
-/// be a second thing to get wrong.
+/// Control-loop steps per blackbox record. Derived from the loop rate
+/// rather than restated, so changing one does not silently change the
+/// logged rate.
 #[cfg(feature = "blackbox")]
 const BLACKBOX_DECIM: u32 = blackbox::decimation(8000, blackbox::DEFAULT_RATE_HZ);
 
@@ -3919,6 +3935,8 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
     // Longest controller step in the reporting window, CPU cycles.
     let mut step_cyc_max: u32 = 0;
     let mut cmd_armed = false;
+    #[cfg(feature = "blackbox")]
+    let mut recorder = flight_log::Recorder::new(BLACKBOX_DECIM);
 
     // Seeded from the first DWT read; every later dt is measured (see loop).
     let mut last_cyc = cortex_m::peripheral::DWT::cycle_count();
@@ -3938,7 +3956,7 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
     let mut telem_last_period = [0u32; 4];
     // Loop-rate and missed-sample report, armed or not, once per second of
     // DWT time. The loop is on the fast executor, but it can still lose
-    // samples: flash programming in persist_task masks all interrupts,
+    // samples: the logger masks interrupts while it waits for a full ring,
     // and the chain IMU read -> MEKF -> this loop -> DShot frame may not
     // fit in one IMU period. `missed` is IMU samples published minus
     // iterations run; it should read 0.
@@ -4011,6 +4029,7 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
             thrust: 0.0,
             setpoint: Setpoint::Rate([0.0; 3]),
             armed: false,
+            motion: ([0.0; 3], 0.0, false),
         });
 
         cmd_armed = cmd.armed;
@@ -4093,39 +4112,36 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
                     }
                 }
                 // ---- Blackbox ----
-                // Decimated, and only while armed: a log of the aircraft
-                // sitting on the bench is 143 s of flash burned before
-                // takeoff, and the region cannot be partially reused.
+                // From the first throttle-up after arming: the region holds
+                // 71 s and cannot be partially reused, so none of it goes on
+                // an aircraft waiting on the ground.
                 //
                 // try_send, never await. This is the 8 kHz loop; blocking
                 // it on a flash write would be exactly the mistake the
                 // staging channel exists to avoid.
                 #[cfg(feature = "blackbox")]
-                {
+                if airmode {
                     use core::sync::atomic::Ordering;
-                    if telem_frames.is_multiple_of(BLACKBOX_DECIM) {
-                        let sample = plant_log::PlantSample {
-                            t_ms: Instant::now().as_millis() as u32,
-                            cmd: core::array::from_fn(|i| {
-                                (motor_outputs.motors[i].clamp(0.0, 1.0)
-                                    * plant_log::CMD_SCALE) as u16
-                            }),
-                            period_us: core::array::from_fn(|i| match telemetry[i] {
-                                BbTelemetry::Erpm { period_us }
-                                    if period_us > 0 && period_us <= u16::MAX as u32 =>
-                                {
-                                    period_us as u16
-                                }
-                                _ => plant_log::NO_TELEMETRY,
-                            }),
-                            gyro_dps10: core::array::from_fn(|i| {
-                                (imu.gyro[i] * plant_log::GYRO_SCALE) as i16
-                            }),
-                        };
-                        if BLACKBOX_LOG.try_send(sample).is_err() {
-                            BLACKBOX_DROPPED.fetch_add(1, Ordering::Relaxed);
-                        }
+                    use flight_log::{flag, RecorderInput};
+                    let (velocity, altitude, gps) = cmd.motion;
+                    let bad = KF_ACCEL_CLIPPED.load(Ordering::Relaxed);
+                    let sample = recorder.push(&RecorderInput {
+                        t_ms: Instant::now().as_millis() as u32,
+                        inner: *inner.record(),
+                        throttle: motor_outputs.motors,
+                        gyro_dps: imu.gyro,
+                        accel: imu.accel,
+                        attitude: imu.quaternion,
+                        velocity,
+                        altitude,
+                        flags: if gps { flag::GPS } else { 0 }
+                            | if bad { flag::ACCEL_BAD } else { 0 },
+                    });
+                    if sample.is_some_and(|s| BLACKBOX_LOG.try_send(s).is_err()) {
+                        BLACKBOX_DROPPED.fetch_add(1, Ordering::Relaxed);
                     }
+                } else {
+                    recorder.restart();
                 }
 
                 if telem_frames >= TELEM_REPORT_FRAMES {

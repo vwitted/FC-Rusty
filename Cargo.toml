@@ -97,7 +97,7 @@ mpc-bench = []
 # motor-test loop.
 dshot-rx-probe = []
 
-# Flight blackbox: log the plant to flash bank 2 during flight.
+# Flight blackbox: log the flight to flash bank 2 (src/flight_log.rs).
 #
 # Off by default. It costs a flash write per logged sample and a 8 KB
 # staging channel, and a flight build that logs when nobody asked is a

@@ -6,7 +6,7 @@ rem
 rem Locates Git Bash and hands off, so the invocation lives in one place.
 rem Same split as test-host.cmd.
 rem
-rem This is the only one of the plant/blackbox scripts with a .cmd twin:
+rem This and flight-log are the plant/blackbox scripts with a .cmd twin:
 rem the others flash the board, and that needs dfu-util and lsusb, which
 rem are not available on this Windows machine (see the workspace
 rem CLAUDE.md). Flashing is a Debian job; fitting a log is not.
