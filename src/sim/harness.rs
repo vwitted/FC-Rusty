@@ -14,6 +14,7 @@ use crate::control::mpc::MPC_DT;
 use crate::control::position::PositionGains;
 use crate::control::stack::{HoldInputs, InnerInput, InnerLoop, OuterLoop, PositionHold, Setpoint, Tuning};
 use crate::control::attitude::quat_from_euler;
+use crate::control::force_observer::ForceInput;
 use crate::control::trajectory::Path;
 use crate::imu_filter::Biquad;
 use crate::sim::conditions::{CommandDelay, Conditions, EscTelemetry, PropWashState, RotorVibrationState};
@@ -760,6 +761,17 @@ pub fn run_case(
             let gps_accel_fresh =
                 last_gps_vel.is_some() && since_fix <= crate::gps_accel::STALE_AFTER_S;
 
+            outer.observe(&ForceInput {
+                accel: truth.accel,
+                invalid: false,
+                attitude: match &mekf {
+                    Some(m) => m.quaternion(),
+                    None => sim.state.q,
+                },
+                thrust_fraction: inner.thrust_fraction(),
+                altitude_up: alt,
+                dt: dt_outer,
+            });
             if let Some(mode) = h.firmware_mode {
                 // Drive the FIRMWARE's mode logic. The estimate is built
                 // from truth: this exercises the control path, not the

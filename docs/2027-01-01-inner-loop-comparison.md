@@ -150,9 +150,33 @@ Tilt-estimate RMS, deg, against the plan's gate ("no worse"), 36 seeds:
 3.0. It was selected on the whole. Firmware leaves position hold when GPS
 goes stale, which `gps_dropout_10s` does not model.
 
-- Steady wind still leaves an offset. Plan Task 14 removes it.
+- Steady wind leaves an offset. The force observer below removes it.
 - On paths the estimator now sets the error: compare the last two columns. In
   a sustained 8 m/s turn its tilt error is 6.6 degrees.
+
+## Force observer
+
+Part of `indi_flat` (`control/force_observer.rs`). Across the thrust axis an
+accelerometer reads only outside forces, so wind is measured without using
+the thrust figure. Along it, the reading over the thrust expected from rotor
+speed gives the error of that figure. Distance from the target, RMS, m:
+
+| | observer off | on | on, true state |
+|---|---|---|---|
+| Hold, calm | 0.89 | 0.89 | 0.00 |
+| Hold, 15 m/s wind | 2.00 | 0.97 | 0.07 |
+| Hold, 22 m/s wind | 3.93 | 1.08 | 0.16 |
+| Figure 8 at 9 m/s, 8 m/s wind | 0.97 | 0.86 | 0.10 |
+| Figure 8 at 9 m/s | 0.76 | 0.85 | 0.05 |
+| Circle 10 m, 8 m/s | 3.62 | 4.08 | 0.09 |
+
+- Fast paths get up to 14 % worse with the estimators and several times
+  better on true state. The push is rotated by the attitude estimate, so its
+  error enters here too. Plan Task 15a is next.
+- `gps_dropout_10s`, 384 seeds: tilt errors over 20 degrees in 16 runs with
+  the PD, 10 with the observer off, 16 with it on; over 30 in 0, 1 and 1. No
+  aircraft lost. The observer does not change that tail.
+- 30 % more mass all at once: within 0.3 m of height after 2 s, true state.
 
 ## Limits
 

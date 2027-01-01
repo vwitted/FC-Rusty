@@ -1,6 +1,6 @@
 # INDI, Flatness Control and Trajectory MPC Implementation Plan
 
-> **Status 2027-01-01:** Tasks 1 and 6-10 done. Task 10's gate is not met on torque-step peak; the user selected INDI on overall judgement. See `docs/2027-01-01-inner-loop-comparison.md`. Task 11 is done except the split into separate rate and DShot tasks, which waits for Task 2's timing. Task 12's attitude law is done and selected; its flatness map went into Task 13. Task 13 is done and selected, with its gate missed by a small margin (see the comparison). Controllers are interchangeable options (section 3a), and PID and the attitude MPC stay available in firmware.
+> **Status 2027-01-01:** Tasks 1 and 6-10 done. Task 10's gate is not met on torque-step peak; the user selected INDI on overall judgement. See `docs/2027-01-01-inner-loop-comparison.md`. Task 11 is done except the split into separate rate and DShot tasks, which waits for Task 2's timing. Task 12's attitude law is done and selected; its flatness map went into Task 13. Task 13 is done and selected, with its gate missed by a small margin (see the comparison). Task 14 is done except the drag fit. Controllers are interchangeable options (section 3a), and PID and the attitude MPC stay available in firmware.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -270,8 +270,10 @@ Implements equations 14-28 of Sun et al. in NED/FRD, using the measured attitude
 
 **Produces:** `ForceObserver::step(sf_body, q, speed, dt) -> [f32;3]`: measured NED acceleration minus thrust from rotor speed and gravity, low-passed at 0.2 s, limited to 5 m/s², held when the accelerometer clips. Drag feedforward uses `drag_lin`; the observer sees only what drag does not explain.
 
-- [ ] Tests: `steady_wind_is_recovered` (within 0.2 m/s²); `payload_step_is_recovered` (+30 % mass, altitude error under 0.3 m within 2 s); `hover_reads_zero`; `clipped_window_holds`; `fit_drag_recovers_coefficients` (within 10 %).
-- [ ] Implement, feed DFBC, compare `gusts` with and without, commit.
+- [x] Tests (drag fit excepted): `steady_wind_is_recovered` (within 0.2 m/s²); `payload_step_is_recovered` (+30 % mass, altitude error under 0.3 m within 2 s); `hover_reads_zero`; `clipped_window_holds`; `fit_drag_recovers_coefficients` (within 10 %).
+- [x] Implement, feed DFBC, compare `gusts` with and without, commit.
+- [x] Changed from the design: wind is read across the thrust axis, where no thrust model is needed, and the thrust error is a ratio, not a force.
+- [ ] Drag feedforward and `fit_drag`: not built. On true state the observer alone keeps an 8 m/s circle within 0.1 m. Revisit with flight logs (Task 5).
 
 ### Task 15: Effectiveness and lag identification
 
@@ -283,6 +285,10 @@ Recursive least squares on filtered increments, following Blaha et al. equations
 - [ ] Log estimates at 1 Hz and warn beyond ±30 % of the airframe values. This is the default.
 - [ ] Live use as a `Tuning` option, off in every shipped set. Limits: ±30 % of the airframe values, slew 5 % per second, freeze on bad telemetry, saturation or ground contact. Repeat the Task 10 gate with it on.
 - [ ] Do not turn it on by default until logged estimates have been compared with the airframe values over normal flights, and the user agrees.
+
+### Task 15a: Estimator in sustained turns
+
+Agreed 2027-01-01, to follow Task 14. In a 10 m circle at 8 m/s the tilt estimate is 6.6° off and the path error is 3.6 m, against 0.3 m on true state (`path_compare`). Find the cause before choosing a fix.
 
 ---
 
@@ -328,10 +334,6 @@ Architectures at the chosen point: DFBC+INDI, LQR+INDI, MPC+INDI, MPC+PID, and t
 
 - [ ] Metrics: position and heading RMSE and maximum, settling time, saturation fraction, constraint violation, solver statistics, crash rate. Run once on true state and once on the estimators.
 - [ ] Decision rule, fixed now: MPC becomes the default only for scenarios where it lowers position RMSE by at least 10 % or the crash rate, on holdout seeds, with estimators in the loop. Otherwise DFBC+INDI stays the default. Write up either result.
-
-### Task 15a: Estimator in sustained turns
-
-Agreed 2027-01-01, to follow Task 14. In a 10 m circle at 8 m/s the tilt estimate is 6.6° off and the path error is 3.6 m, against 0.3 m on true state (`path_compare`). Find the cause before choosing a fix.
 
 ---
 

@@ -282,6 +282,10 @@ d`).
     with true thrust at 70 % of the airframe's figure. AltHold and the
     failsafe descents keep the altitude PID. `TUNING_INDI_TILT` is the
     previous set.
+    A force observer (`control/force_observer.rs`) cancels wind and corrects
+    the thrust figure in the position modes. It learns only after the
+    aircraft has been 1 m up since arming. It does not act in AltHold or
+    `FailsafeBlind`.
     The `MEKF` line reports `accel_clip`, accel windows with a full-scale
     sample per second. Near zero is expected; if not, balance props or soften
     the mount.
@@ -507,6 +511,7 @@ All host-tested (`cargo test --lib --no-default-features --target x86_64-unknown
 | Attitude MPC     | `control/mpc.rs`         | 6-state roll/pitch/yaw+rates, tinympc ADMM, 100 Hz. Option, not selected |
 | Altitude hold    | `control/altitude.rs`    | PID + hover feedforward, anti-windup, gated on PosKF.ready   |
 | Position PD      | `control/position.rs`    | Horizontal hold, world→body rotation, tilt-limited. Option, not selected |
+| Force observer   | `control/force_observer.rs` | Wind, and the error of the thrust figure, from accelerometer and rotor speed. Flown in the position modes |
 | Trajectory       | `control/trajectory.rs`  | Smooth reference and flatness map, three axes. Flown in the position modes |
 | Quad-X mixer     | `control/mixer.rs`       | Airmode + no-airmode paths, phantom-thrust prevention         |
 | Arming FSM       | `control/arming.rs`      | Pre-arm (thr/lvl/imu/rc/altitude_ref), soft baro-or-GPS gate, failsafe-on-RC-loss (never disarms; control loop chooses descent), IMU-loss-only auto-disarm |

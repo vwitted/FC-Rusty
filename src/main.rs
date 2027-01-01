@@ -89,6 +89,7 @@ mod control {
     pub mod arming;
     pub mod attitude;
     pub mod cal_led;
+    pub mod force_observer;
     pub mod indi;
     pub mod mag_cal;
     pub mod mixer;
@@ -153,6 +154,7 @@ use control::mag_cal::{CalCommand, MagCalibrator, DECLINATION_DEG};
 use airframe::{Airframe, Source};
 use control::mixer::AirmodeGate;
 use control::modes::{CogGate, EntryState, FlightMode, ModeSelect, NavEvent, NavInputs, PosEstimate};
+use control::force_observer::ForceInput;
 use control::mpc::{MPC_DT, MPC_PERIOD_US};
 use control::stack::{InnerInput, InnerKind, InnerLoop, OuterLoop, Setpoint, Tuning};
 use drivers::baro::{self, BaroSample};
@@ -249,6 +251,10 @@ pub struct OuterLoopCommand {
     pub setpoint: Setpoint,
     pub armed: bool,
 }
+
+/// `InnerLoop::thrust_fraction`, as f32 bits. control_loop writes it at
+/// 8 kHz; navigation_task's force observer reads it at 100 Hz.
+static ROTOR_THRUST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 static OUTER_CMD: Watch<CriticalSectionRawMutex, OuterLoopCommand, 2> = Watch::new();
 
@@ -3695,6 +3701,16 @@ async fn navigation_task() {
                     last_imu.gyro[2] * DEG2RAD,
                 ];
                 let yaw_rad = angles_rad[2];
+                outer.observe(&ForceInput {
+                    accel: last_imu.accel,
+                    invalid: KF_ACCEL_CLIPPED.load(core::sync::atomic::Ordering::Relaxed),
+                    attitude: last_imu.quaternion,
+                    thrust_fraction: f32::from_bits(
+                        ROTOR_THRUST.load(core::sync::atomic::Ordering::Relaxed),
+                    ),
+                    altitude_up: last_pos_est.map_or(0.0, |e| e.altitude_up),
+                    dt: dt_outer,
+                });
 
                 // -- Determine desired roll/pitch/yaw and thrust per mode --
                 // The logic itself lives in control::modes::nav_step, so it
@@ -3961,6 +3977,10 @@ async fn control_loop(mut dshot: DshotBitbang<'static>) -> ! {
                 // integrator can't wind up before takeoff.
                 inner.step_grounded(&input)
             };
+            ROTOR_THRUST.store(
+                inner.thrust_fraction().to_bits(),
+                core::sync::atomic::Ordering::Relaxed,
+            );
             step_cyc_max = step_cyc_max
                 .max(cortex_m::peripheral::DWT::cycle_count().wrapping_sub(step_start));
 

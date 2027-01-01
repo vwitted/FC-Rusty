@@ -40,6 +40,7 @@ pub mod control {
     pub mod arming;
     pub mod attitude;
     pub mod cal_led;
+    pub mod force_observer;
     pub mod indi;
     pub mod mag_cal;
     pub mod mixer;

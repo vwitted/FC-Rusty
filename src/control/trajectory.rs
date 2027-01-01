@@ -16,6 +16,7 @@
 #![allow(dead_code)]
 
 use crate::airframe::{Airframe, GRAVITY};
+use crate::control::force_observer::{ForceInput, ForceObserver};
 
 type V3 = [f32; 3];
 
@@ -122,6 +123,8 @@ pub struct FlatTuning {
     /// Integral of altitude error, 1/s³. Finds the throttle error left by a
     /// wrong mass or `max_thrust`, and by a falling battery.
     pub ki_z: f32,
+    /// Smoothing of the force observer, s. 0 turns it off.
+    pub observer_tau_s: f32,
 }
 
 impl FlatTuning {
@@ -130,6 +133,7 @@ impl FlatTuning {
         kp: [1.0, 3.0],
         kd: [1.8, 3.0],
         ki_z: 1.0,
+        observer_tau_s: 0.2,
     };
 }
 
@@ -176,6 +180,7 @@ pub struct FlatPosition {
     model: Airframe,
     reference: PosRef,
     integral_z: f32,
+    forces: ForceObserver,
     /// Ran on the previous tick, and on this one. After a gap the reference
     /// starts again from where the aircraft is.
     ran: [bool; 2],
@@ -197,6 +202,7 @@ impl FlatPosition {
             model: *model,
             reference: PosRef::ORIGIN,
             integral_z: 0.0,
+            forces: ForceObserver::new(tuning.observer_tau_s),
             ran: [false; 2],
         }
     }
@@ -209,7 +215,18 @@ impl FlatPosition {
     /// Disarmed.
     pub fn reset(&mut self) {
         self.integral_z = 0.0;
+        self.forces.reset();
         self.ran = [false; 2];
+    }
+
+    /// Call every outer tick, in every mode, so that the estimate is ready
+    /// when a position mode begins.
+    pub fn observe(&mut self, x: &ForceInput) {
+        self.forces.update(&self.model, x);
+    }
+
+    pub fn forces(&self) -> &ForceObserver {
+        &self.forces
     }
 
     pub fn reference(&self) -> &PosRef {
@@ -222,10 +239,11 @@ impl FlatPosition {
         let z = body_down(m.roll, m.pitch, m.yaw);
         let lean = if z[2] > 0.5 { GRAVITY / z[2] } else { 0.0 };
         let l = self.tuning.limits;
+        let push = self.forces.push();
         self.reference = PosRef {
             p: m.p,
             v: m.v,
-            a: limit([-z[0] * lean, -z[1] * lean, 0.0], l.accel[0], l.accel[1]),
+            a: limit([push[0] - z[0] * lean, push[1] - z[1] * lean, 0.0], l.accel[0], l.accel[1]),
             jerk: [0.0; 3],
         };
     }
@@ -257,8 +275,10 @@ impl FlatPosition {
         let gain = |i: usize| if i == 2 { 1 } else { 0 };
         let a: V3 = core::array::from_fn(|i| r.a[i] + t.kp[gain(i)] * ep[i] + t.kd[gain(i)] * ev[i]);
 
-        // Specific force: what the rotors must supply. Height comes first, so
-        // a tilt limit shortens the horizontal part.
+        // Specific force: what the rotors must supply once the wind has done
+        // its part. Height comes first, so a tilt limit shortens the
+        // horizontal part.
+        let a = sub(a, self.forces.push());
         let fz = (a[2] - GRAVITY).min(-Self::MIN_LIFT);
         let most = -fz * libm::tanf(max_tilt);
         let limited = norm_h(a) > most;
@@ -271,7 +291,8 @@ impl FlatPosition {
         // The integral scales the thrust and leaves its direction alone: what
         // it corrects is a wrong mass or `max_thrust`, which spoils every axis
         // in the same proportion.
-        let force = self.model.mass * along.max(0.0) * (1.0 - self.integral_z / GRAVITY);
+        let force = self.model.mass * along.max(0.0) * (1.0 - self.integral_z / GRAVITY)
+            / self.forces.thrust_ratio();
         let throttle = self.model.throttle_for_thrust(force);
         let out = throttle.clamp(Self::THROTTLE[0], Self::THROTTLE[1]);
 
@@ -537,8 +558,9 @@ mod tests {
     }
 
     /// Fly the firmware's mode logic from `start`, NED, on true state, with
-    /// true thrust `thrust` times the figure the controllers hold.
-    fn fly(t: &Tuning, mode: FlightMode, start: V3, wind: f32, thrust: f32, range: bool, total_s: f32) -> Flight {
+    /// true thrust `thrust` times the figure the controllers hold. Halfway
+    /// through, mass is multiplied by `load`.
+    fn fly(t: &Tuning, mode: FlightMode, start: V3, wind: f32, thrust: f32, range: bool, load: f32, total_s: f32) -> Flight {
         let model = DEADCAT_7IN;
         let truth = Airframe { max_thrust: model.max_thrust * thrust, ..model };
         let dt = 1.0 / 8000.0;
@@ -561,6 +583,9 @@ mod tests {
         let mut setpoint = crate::control::stack::Setpoint::Rate([0.0; 3]);
         let mut last: Option<[f32; 2]> = None;
         for k in 0..(total_s / dt) as usize {
+            if k == (0.5 * total_s / dt) as usize {
+                sim.airframe.mass *= load;
+            }
             let s = &sim.state;
             if k % 80 == 0 {
                 let est = PosEstimate {
@@ -579,6 +604,14 @@ mod tests {
                 note_mode_change(mode, &mut entry);
                 capture_targets(mode, Some(est), true, &mut entry, &mut outer.nav);
                 let angles = [s.roll, s.pitch, s.yaw].map(|a| a * D2R);
+                outer.observe(&ForceInput {
+                    accel: sim.read_imu().accel,
+                    invalid: false,
+                    attitude: s.q,
+                    thrust_fraction: inner.thrust_fraction(),
+                    altitude_up: -s.z,
+                    dt: DT,
+                });
                 let hover_throttle = outer.hover_throttle();
                 let out = outer.navigate(&NavInputs {
                     mode,
@@ -641,7 +674,7 @@ mod tests {
         ] {
             for thrust in [1.0, 0.7] {
                 for range in [true, false] {
-                    let f = fly(&TUNING_INDI_FLAT, mode, start, wind, thrust, range, total);
+                    let f = fly(&TUNING_INDI_FLAT, mode, start, wind, thrust, range, 1.0, total);
                     let at = format!(
                         "{mode:?} thrust x{thrust} range {range}: done {:?} {:?}, touch {:.2} m/s, tilt {:.1}, speed {:.1}, step {:.2}, end {:?}",
                         f.disarmed_at, f.event, f.touchdown_speed, f.max_tilt_deg, f.max_speed, f.max_step_deg, f.end
@@ -659,9 +692,30 @@ mod tests {
     #[test]
     fn a_return_starts_gently() {
         let start = [60.0, -40.0, -45.0];
-        let go = |t| fly(t, FlightMode::GpsHome, start, 0.0, 1.0, true, 8.0);
+        let go = |t| fly(t, FlightMode::GpsHome, start, 0.0, 1.0, true, 1.0, 8.0);
         let (flat, pd) = (go(&TUNING_INDI_FLAT), go(&TUNING_INDI_TILT));
         assert!(flat.max_step_deg < 2.0 && flat.max_tilt_deg < 30.0, "{} {}", flat.max_step_deg, flat.max_tilt_deg);
         assert!(pd.max_tilt_deg > 40.0, "{}", pd.max_tilt_deg);
+    }
+
+    /// Steady wind leaves no offset, which the PD and the feedback alone do.
+    #[test]
+    fn holds_its_place_in_wind() {
+        let start = [5.0, -3.0, -10.0];
+        let off = |t: &Tuning| {
+            let f = fly(t, FlightMode::PosHold, start, 12.0, 1.0, false, 1.0, 14.0);
+            size(sub(f.end, start))
+        };
+        let blind = Tuning { flat: FlatTuning { observer_tau_s: 0.0, ..T }, ..TUNING_INDI_FLAT };
+        let (with, without) = (off(&TUNING_INDI_FLAT), off(&blind));
+        assert!(with < 0.15 && without > 0.8, "with {with} m, without {without} m");
+    }
+
+    /// 30 % more mass all at once: back within 0.3 m after 2 s.
+    #[test]
+    fn carries_a_sudden_load() {
+        let start = [0.0, 0.0, -10.0];
+        let f = fly(&TUNING_INDI_FLAT, FlightMode::PosHold, start, 0.0, 1.0, false, 1.3, 4.0);
+        assert!((f.end[2] - start[2]).abs() < 0.3, "{:?}", f.end);
     }
 }

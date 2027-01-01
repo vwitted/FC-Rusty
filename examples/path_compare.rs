@@ -4,6 +4,7 @@
 //        --target <host triple> -- <tuning>...
 //   PLANT=<airframe>   default deadcat_7in
 //   FLAT_KP, FLAT_KD   horizontal gains of the flatness option
+//   FLAT_OBSERVER      smoothing of its force observer, s; 0 is off
 //   FLAT_KPZ, FLAT_KDZ, FLAT_KIZ    vertical
 //
 // Runs est_eval: PosKF, MEKF and the firmware's GPS compensation in the
@@ -41,6 +42,7 @@ fn main() {
             f.kp = [env("FLAT_KP").unwrap_or(f.kp[0]), env("FLAT_KPZ").unwrap_or(f.kp[1])];
             f.kd = [env("FLAT_KD").unwrap_or(f.kd[0]), env("FLAT_KDZ").unwrap_or(f.kd[1])];
             f.ki_z = env("FLAT_KIZ").unwrap_or(f.ki_z);
+            f.observer_tau_s = env("FLAT_OBSERVER").unwrap_or(f.observer_tau_s);
             t
         })
         .collect();

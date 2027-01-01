@@ -34,6 +34,7 @@
 use crate::airframe::Airframe;
 use crate::control::altitude::{AltitudeController, AltitudeGains};
 use crate::control::attitude::{AttitudeTarget, TiltTuning};
+use crate::control::force_observer::ForceInput;
 use crate::control::indi::{Indi, IndiInput, IndiTuning};
 use crate::control::mixer::{ControlDemand, Mixer, QUAD_X};
 use crate::control::modes::{nav_step, Hold, NavInputs, NavOutputs, NavState};
@@ -343,6 +344,14 @@ impl OuterLoop {
         self.nav.current_thrust
     }
 
+    /// Accelerometer and rotor thrust for the force observer. Call once per
+    /// tick, before `navigate` or `hold`. Only the flatness option uses it.
+    pub fn observe(&mut self, x: &ForceInput) {
+        if let Some(flat) = self.nav.flat.as_mut() {
+            flat.observe(x);
+        }
+    }
+
     /// Run the flight-mode logic and pass its reference to the attitude
     /// loop.
     pub fn navigate(&mut self, inputs: &NavInputs) -> NavOutputs {
@@ -443,6 +452,11 @@ pub struct InnerLoop {
 }
 
 impl InnerLoop {
+    /// Total thrust now over `max_thrust`, from rotor speeds.
+    pub fn thrust_fraction(&self) -> f32 {
+        self.rotors.speed().iter().map(|s| s * s).sum::<f32>() / 4.0
+    }
+
     /// `fs_hz` is the rate this loop is called at.
     pub fn new(model: &Airframe, tuning: &Tuning, fs_hz: f32) -> Self {
         let controller = match tuning.stack.inner {

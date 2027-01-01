@@ -53,6 +53,7 @@ use crate::sim::conditions::{CommandDelay, Conditions, EscTelemetry, PropWashSta
 use crate::sim::degrade::{Degradation, Degrader};
 use crate::airframe::Airframe;
 use crate::airframes::RACER_5IN;
+use crate::control::force_observer::ForceInput;
 use crate::control::trajectory::Path;
 use crate::control::stack::{HoldInputs, InnerInput, InnerLoop, OuterLoop, PositionHold, Setpoint, Tuning};
 use crate::sim::harness::{FailCause, Rates, FLYAWAY_MARGIN_M};
@@ -1037,6 +1038,14 @@ pub fn run_traced(
                     [gyro_corr[0] * DEG2RAD, gyro_corr[1] * DEG2RAD, gyro_corr[2] * DEG2RAD],
                 )
             };
+            outer_loop.observe(&ForceInput {
+                accel: if sc.control_on_truth { truth.accel } else { a_kf },
+                invalid: !sc.control_on_truth && kf_coast,
+                attitude: if sc.control_on_truth { sim.state.q } else { mekf.quaternion() },
+                thrust_fraction: inner_loop.thrust_fraction(),
+                altitude_up: alt_up,
+                dt: dt_outer,
+            });
             let tilt = outer_loop.hold(&HoldInputs {
                 altitude_target: alt_target,
                 altitude_up: alt_up,
