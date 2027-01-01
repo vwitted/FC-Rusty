@@ -289,7 +289,7 @@ Recursive least squares on filtered increments, following Blaha et al. equations
 ### Task 15a: Estimator in sustained turns
 
 - [x] Cause found and fixed 2027-01-01: `sim/ITERATIONS.md`, iteration 28. 8 m/s circle: tilt error 7.0° to 1.4°, path error 4.1 m to 0.8 m.
-- [ ] Decide the exception to the sim-eval rule, then update `sim/latest.json` and `sim/baseline.json`.
+- [x] Exception accepted by the user 2027-01-01; `sim/latest.json` and `sim/baseline.json` updated. Assembly-error scenarios are now exempt from the rule.
 
 ---
 

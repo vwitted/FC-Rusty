@@ -17,6 +17,8 @@ ctrl.rate_kd = 0.00015
 total_s = 20
 pos_hold = true
 wind_ned = [6, 0, 0]
+# Assembly error: reported, not judged by --compare.
+setup_fault = true
 est_accel_sign = [-1, 1, 1]
 pass.max_rmse_attitude = 2.0
 pass.max_rmse_altitude = 0.5

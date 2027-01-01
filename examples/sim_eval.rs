@@ -260,6 +260,9 @@ struct Scenario {
     params: EstParams,
     tun: Tuning,
     pass: PassRule,
+    /// The aircraft is wired or mounted wrongly. Run and shown, but not
+    /// judged by `compare`.
+    setup_fault: bool,
 }
 
 fn load_scenario(path: &str, overrides: &BTreeMap<String, Val>) -> Scenario {
@@ -280,6 +283,7 @@ fn load_scenario(path: &str, overrides: &BTreeMap<String, Val>) -> Scenario {
             max_overshoot: f32::INFINITY,
             max_divergence: 0,
         },
+        setup_fault: false,
     };
     let mut deg = Degradation::none();
     for (k, v) in &m {
@@ -392,6 +396,7 @@ fn load_scenario(path: &str, overrides: &BTreeMap<String, Val>) -> Scenario {
             "ctrl.rate_kp" => s.tun.pid.rate.kp = v.num(k),
             "ctrl.rate_ki" => s.tun.pid.rate.ki = v.num(k),
             "ctrl.rate_kd" => s.tun.pid.rate.kd = v.num(k),
+            "setup_fault" => s.setup_fault = v.boolean(k),
             "pass.max_rmse_attitude" => s.pass.max_rmse_attitude = v.num(k),
             "pass.max_rmse_altitude" => s.pass.max_rmse_altitude = v.num(k),
             "pass.max_overshoot" => s.pass.max_overshoot = v.num(k),
@@ -428,6 +433,7 @@ struct Score {
     max_overshoot: Option<f64>,
     divergence_count: u32,
     pass: bool,
+    setup_fault: bool,
 }
 
 fn score(s: &Scenario, runs: &[EstRun]) -> Score {
@@ -452,7 +458,7 @@ fn score(s: &Scenario, runs: &[EstRun]) -> Score {
         && within(ra, s.pass.max_rmse_attitude)
         && within(rl, s.pass.max_rmse_altitude)
         && within(ovs, s.pass.max_overshoot);
-    Score { rmse_attitude: ra, rmse_altitude: rl, max_overshoot: ovs, divergence_count: div, pass }
+    Score { rmse_attitude: ra, rmse_altitude: rl, max_overshoot: ovs, divergence_count: div, pass, setup_fault: s.setup_fault }
 }
 
 fn run_scenario(s: &Scenario, detail: bool) -> Score {
@@ -522,18 +528,20 @@ fn fmt_opt(v: Option<f64>) -> String {
 fn score_json(sc: &Score) -> String {
     format!(
         "{{\"rmse_attitude\": {}, \"rmse_altitude\": {}, \"max_overshoot\": {}, \
-         \"divergence_count\": {}, \"pass\": {}}}",
+         \"divergence_count\": {}, \"pass\": {}{}}}",
         fmt_opt(sc.rmse_attitude),
         fmt_opt(sc.rmse_altitude),
         fmt_opt(sc.max_overshoot),
         sc.divergence_count,
-        sc.pass
+        sc.pass,
+        if sc.setup_fault { ", \"setup_fault\": true" } else { "" }
     )
 }
 
 // ---------------------------------------------------------------- compare
 //
-// Acceptance rule, fixed before the baseline was taken and not changed after:
+// Acceptance rule, fixed before the baseline was taken and changed once since
+// (2027-01-01, by the user: setup faults are exempt):
 // a candidate is ACCEPTED iff
 //   - at least one (scenario, metric) IMPROVES on the current best, and
 //   - no (scenario, metric) REGRESSES against the current best, and
@@ -544,6 +552,14 @@ fn score_json(sc: &Score) -> String {
 // nothing worse than the floor, not zero change. divergence_count is exact;
 // pass going true -> false is a regression, false -> true an improvement.
 // null (every seed failed) is worse than any number.
+//
+// Scenarios marked `setup_fault = true` in their file are left out of all
+// three conditions: a sensor wired or mounted the wrong way round is for the
+// bench to find, and how well the estimator bears it says little about the
+// estimator. Their changes are still printed, as "setup fault". An
+// improvement there does not earn acceptance either. The mark is for
+// assembly errors only. A fault that can arise in flight (vibration, loss of
+// GPS, interference) is judged.
 
 const REL_EPS: f64 = 0.01;
 const ABS_EPS: [(&str, f64); 3] =
@@ -639,11 +655,22 @@ fn compare(old: &str, new: &str, base: Option<&str>) -> ExitCode {
     let b = base.map(read_suite);
     let mut improved = Vec::new();
     let mut regressed = Vec::new();
+    let mut exempt = Vec::new();
     for (name, nf) in &n {
         let Some(of) = o.get(name) else { die(&format!("{old}: no scenario {name}")) };
-        for (metric, nv) in nf {
+        let setup_fault = nf.contains_key("setup_fault");
+        for (metric, nv) in nf.iter().filter(|(m, _)| *m != "setup_fault") {
             let ov = of.get(metric).copied().flatten();
             let show = |v: Option<f64>| v.map_or("null".into(), |x| format!("{x:.4}"));
+            if setup_fault {
+                let how = match delta(metric, ov, *nv) {
+                    Delta::Better => "better",
+                    Delta::Worse => "worse",
+                    Delta::Same => continue,
+                };
+                exempt.push(format!("{name}.{metric} {} -> {} ({how})", show(ov), show(*nv)));
+                continue;
+            }
             match delta(metric, ov, *nv) {
                 Delta::Better => improved.push(format!("{name}.{metric} {} -> {}", show(ov), show(*nv))),
                 Delta::Worse => regressed.push(format!("{name}.{metric} {} -> {}", show(ov), show(*nv))),
@@ -659,6 +686,9 @@ fn compare(old: &str, new: &str, base: Option<&str>) -> ExitCode {
     }
     for i in &improved {
         println!("  improved   {i}");
+    }
+    for e in &exempt {
+        println!("  setup fault, not judged   {e}");
     }
     for r in &regressed {
         println!("  REGRESSED  {r}");

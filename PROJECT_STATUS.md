@@ -291,8 +291,7 @@ d`).
     the mount.
 
 11. **Attitude estimator in turns (2027-01-01). Host-tested; not
-    bench-tested or flown. Exception to the sim-eval rule not yet
-    decided.** The magnetometer corrects heading only
+    bench-tested or flown.** The magnetometer corrects heading only
     (`MekfParams::mag_heading_only`). With fresh GPS the accelerometer is
     matched against GPS acceleration over the same interval
     (`gps_accel::MatchedForce`), which also learns the receiver's latency.

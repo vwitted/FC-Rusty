@@ -61,6 +61,9 @@ cargo sim-eval --suite sim/scenarios --detail       # all scenarios; fault evide
 cargo sim-eval --compare sim/latest.json new.json --baseline sim/baseline.json
 scripts/sim-eval.sh ... / scripts\sim-eval.cmd ...  # same, from bash / PowerShell
 ```
+`setup_fault = true` in a scenario marks an assembly error, such as a reversed
+sensor axis. It runs and is shown, but `--compare` does not judge it.
+
 `cargo sim-eval` is an alias (.cargo/config.toml) using `--target host-tuple`,
 so it is identical in both shells. The loop (src/sim/est_eval.rs) runs the
 firmware estimator wiring end to end -- MEKF, PosKF, gps_accel, IMU front-end
