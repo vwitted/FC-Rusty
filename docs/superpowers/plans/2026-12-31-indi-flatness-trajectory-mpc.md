@@ -23,9 +23,9 @@ Each has a default, so none blocks Tasks 1-10.
 | Q1 | Exact prop (diameter, pitch, blades), motor model and KV, magnet count, and ESC firmware? | Rotor inertia, yaw torque and top speed. `plant_fit` assumes 7 pole pairs; a wrong count scales every rotor speed. | 7 in, 7 pole pairs, fitted values from Task 4 |
 | Q2 | All-up weight as it will fly, with GPS, rangefinder and battery? | Sets the hover point and the scale-test target. The recorded 750 g predates the range module. | 0.750 kg |
 | Q3 | May the bench throttle cap rise from 25 % to 40 % for the scale test, with the frame ballasted? | Hover is estimated at 26 %, just above today's `MAX_PCT`. Without it the thrust curve stops short of hover. | No change; extrapolate from 25 % |
-| Q4 | What should fly trajectories: only the existing modes (PosHold, GPS home, Land), or waypoint missions too? | MPC pays off on demanding trajectories. The existing modes rarely produce one, so without missions it may stay a sim-only result. | Existing modes; harder paths in sim only |
+| Q4 | What should fly trajectories: only the existing modes (PosHold, GPS home, Land), or waypoint missions too? | MPC pays off on demanding trajectories. The existing modes rarely produce one, so without missions it may stay a sim-only result. | **Answered 2027-01-01: waypoint flying is wanted.** See Task 20 (provisional) |
 | Q5 | What limits do you want: tilt, body rates, speed? | Sets the envelope that tuning and sweeps are scored on. Today: 30° stick, 45° position tilt, 40 °/s from the MPC. | 45° tilt, 200 °/s roll/pitch, 90 °/s yaw, 15 m/s |
-| Q6 | May in-flight identification adjust INDI's model live, or only log? | Live adaptation tracks prop wear and payload, but a bad estimate destabilises the inner loop. | Log only |
+| Q6 | May in-flight identification adjust INDI's model live, or only log? | Live adaptation tracks prop wear and payload, but a bad estimate dedestabilises the inner loop. | **Answered 2027-01-01: live use wanted as an option, off by default** until tested thoroughly in normal flight. See Task 15 |
 
 Your tap-test reading is right: raw IMU samples recorded while you tap points on the frame. Task 3 builds that, and the same capture serves the swing test for inertia.
 
@@ -280,7 +280,9 @@ Implements equations 14-28 of Sun et al. in NED/FRD, using the measured attitude
 Recursive least squares on filtered increments, following Blaha et al. equations 10-16: speed curve and lag per motor; roll, pitch and yaw effectiveness per motor. Slow forgetting (5 s), covariance limit, and updates only when excited. The same code runs offline on blackbox logs.
 
 - [ ] Tests: `recovers_effectiveness` (within 15 % on a manoeuvring sim flight); `hover_does_not_drift` (60 s, under 2 % change); `bad_telemetry_is_ignored`.
-- [ ] Default (Q6): log estimates at 1 Hz and warn beyond ±30 % of the airframe values. If live use is approved: limit to ±30 %, slew at 5 % per second, and repeat the Task 10 gate with it on.
+- [ ] Log estimates at 1 Hz and warn beyond ±30 % of the airframe values. This is the default.
+- [ ] Live use as a `Tuning` option, off in every shipped set. Limits: ±30 % of the airframe values, slew 5 % per second, freeze on bad telemetry, saturation or ground contact. Repeat the Task 10 gate with it on.
+- [ ] Do not turn it on by default until logged estimates have been compared with the airframe values over normal flights, and the user agrees.
 
 ---
 
@@ -327,6 +329,10 @@ Architectures at the chosen point: DFBC+INDI, LQR+INDI, MPC+INDI, MPC+PID, and t
 - [ ] Metrics: position and heading RMSE and maximum, settling time, saturation fraction, constraint violation, solver statistics, crash rate. Run once on true state and once on the estimators.
 - [ ] Decision rule, fixed now: MPC becomes the default only for scenarios where it lowers position RMSE by at least 10 % or the crash rate, on holdout seeds, with estimators in the loop. Otherwise DFBC+INDI stays the default. Write up either result.
 
+### Task 15a: Estimator in sustained turns
+
+Agreed 2027-01-01, to follow Task 14. In a 10 m circle at 8 m/s the tilt estimate is 6.6° off and the path error is 3.6 m, against 0.3 m on true state (`path_compare`). Find the cause before choosing a fix.
+
 ---
 
 ## Phase F - Flight validation
@@ -338,6 +344,25 @@ Architectures at the chosen point: DFBC+INDI, LQR+INDI, MPC+INDI, MPC+PID, and t
 - [ ] Hover 30 s with blackbox: compare hover speed, torque estimates and `missed`. Then small attitude steps; compare rise time with sim.
 - [ ] Refit inertia, effectiveness and drag from the logs. Re-run the tuner if any value moved over 20 %.
 - [ ] PosHold and GPS home on DFBC. MPC only where Task 18 selected it.
+
+## Phase G - Autonomous flight (provisional)
+
+### Task 20: Waypoint missions
+
+Requested by the user 2027-01-01. **Not designed or approved.** It needs its own plan, made with the user, before any code.
+
+Already in place: `RefGen` flies to a point within speed, acceleration and jerk limits; `Goal::Path` follows a path with derivatives; GPS home, Land and the rescue sequence.
+
+To settle in that plan:
+
+- What a mission contains: waypoints, speed, altitude reference, heading, actions, ending.
+- Stop at each waypoint, or fly through on a smooth path. The second gives Task 16 a use.
+- How missions are loaded and stored, and from what ground software.
+- Pilot takeover, and behaviour on loss of RC, GPS or battery during a mission.
+- Geofence, terrain and obstacles. The rangefinder looks down only.
+- Pre-flight checks, and the local rules on autonomous flight.
+
+Depends on Task 19: the existing modes flown first.
 
 ## 5. Not included
 

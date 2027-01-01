@@ -558,6 +558,14 @@ Rate PID (8 kHz) → torque demands → mixer → DShot → motors
 
 ## Post-Alpha Directions
 
+### Autonomous flight (provisional, logged 2027-01-01)
+Waypoint missions are wanted. Needs its own plan; the open questions are
+Task 20 of `docs/superpowers/plans/2026-12-31-indi-flatness-trajectory-mpc.md`.
+
+### Live identification (logged 2027-01-01)
+Wanted as an option, off by default until tested thoroughly in normal
+flight. Task 15 of the same plan.
+
 Parked here so they aren't forgotten. **None of these should be started
 until the post-Alpha tweaks above are done.**
 
