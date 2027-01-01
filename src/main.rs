@@ -99,6 +99,7 @@ mod control {
     pub mod rotor;
     pub mod stack;
     pub mod sync_filter;
+    pub mod trajectory;
 }
 mod accel_mirror;
 mod airframe;
@@ -182,7 +183,7 @@ use estimation::{
 /// The aircraft this build flies.
 const FLIGHT_AIRFRAME: Airframe = airframes::DEADCAT_7IN;
 /// Its controllers and gains.
-const FLIGHT_TUNING: Tuning = airframes::deadcat_7in::TUNING_INDI_TILT;
+const FLIGHT_TUNING: Tuning = airframes::deadcat_7in::TUNING_INDI_FLAT;
 
 const FLIGHT_IMU_FILTER: ImuFilterParams =
     ImuFilterParams { gyro_fc_hz: FLIGHT_TUNING.gyro_fc_hz, ..ImuFilterParams::DEFAULT };
@@ -2011,6 +2012,9 @@ async fn mekf_task() {
     let mut report_seq = IMU_SEQ.load(core::sync::atomic::Ordering::Relaxed);
     let mut updates_applied: u32 = 0;
     let mut updates_rejected: u32 = 0;
+    // Accel-update windows (10 ms), and those with a full-scale sample.
+    let mut accel_windows: u32 = 0;
+    let mut accel_clipped: u32 = 0;
     let mut mag_applied: u32 = 0;
     let mut mag_rejected: u32 = 0;
     let mut last_mag_ut: [f32; 3] = [0.0; 3];
@@ -2140,6 +2144,8 @@ async fn mekf_task() {
             // update and tell the PosKF to coast. Measured in sim-eval
             // (accel_saturation): 2/4 diverged -> 0/4.
             let clipped = ACCEL_CLIPPED.swap(false, core::sync::atomic::Ordering::Relaxed);
+            accel_windows += 1;
+            accel_clipped += clipped as u32;
             // In powered flight thrust acts along body -z in every attitude,
             // so a sustained positive body-z specific force is a sensor fault
             // (inverted or mis-mapped axis). Only while armed: disarmed, an
@@ -2344,11 +2350,13 @@ async fn mekf_task() {
             let missed = seq.wrapping_sub(report_seq).saturating_sub(sample_count);
             report_seq = seq;
             defmt::info!(
-                "MEKF {} samples/s (missed {}), accel_upd={}/{}rej, mag_upd={}/{}rej, euler=[{=f32},{=f32},{=f32}]deg, |bias|={=f32}dps",
+                "MEKF {} samples/s (missed {}), accel_upd={}/{}rej, accel_clip={}/{} windows, mag_upd={}/{}rej, euler=[{=f32},{=f32},{=f32}]deg, |bias|={=f32}dps",
                 sample_count,
                 missed,
                 updates_applied,
                 updates_rejected,
+                accel_clipped,
+                accel_windows,
                 mag_applied,
                 mag_rejected,
                 euler_rad[0] * RAD2DEG,
@@ -2359,6 +2367,8 @@ async fn mekf_task() {
             sample_count = 0;
             updates_applied = 0;
             updates_rejected = 0;
+            accel_clipped = 0;
+            accel_windows = 0;
             mag_applied = 0;
             mag_rejected = 0;
             last_report = now;

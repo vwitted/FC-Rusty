@@ -46,14 +46,17 @@ pub struct AttitudeTarget {
     /// Rate at which the heading should be turning, rad/s about world down,
     /// positive clockwise from above.
     pub yaw_rate: f32,
+    /// Rate at which the thrust direction should be turning: an angular
+    /// velocity in world axes, rad/s.
+    pub swing: [f32; 3],
 }
 
 impl AttitudeTarget {
-    pub const LEVEL: AttitudeTarget = AttitudeTarget { q: [1.0, 0.0, 0.0, 0.0], yaw_rate: 0.0 };
+    pub const LEVEL: AttitudeTarget = AttitudeTarget { q: [1.0, 0.0, 0.0, 0.0], yaw_rate: 0.0, swing: [0.0; 3] };
 
     /// From [roll, pitch, yaw], rad, in the 3-2-1 order of conventions.rs.
     pub fn from_euler(angles: [f32; 3], yaw_rate: f32) -> Self {
-        Self { q: quat_from_euler(angles), yaw_rate }
+        Self { q: quat_from_euler(angles), yaw_rate, swing: [0.0; 3] }
     }
 }
 
@@ -81,9 +84,13 @@ fn between(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// World down, in body axes.
-fn down_in_body([w, x, y, z]: [f32; 4]) -> [f32; 3] {
-    [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)]
+/// A world vector in body axes.
+fn into_body([w, x, y, z]: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    [
+        (1.0 - 2.0 * (y * y + z * z)) * v[0] + 2.0 * (x * y + w * z) * v[1] + 2.0 * (x * z - w * y) * v[2],
+        2.0 * (x * y - w * z) * v[0] + (1.0 - 2.0 * (x * x + z * z)) * v[1] + 2.0 * (y * z + w * x) * v[2],
+        2.0 * (x * z + w * y) * v[0] + 2.0 * (y * z - w * x) * v[1] + (1.0 - 2.0 * (x * x + y * y)) * v[2],
+    ]
 }
 
 impl TiltTuning {
@@ -112,14 +119,10 @@ impl TiltTuning {
         let heading = if c2 > 1e-6 { wrap_pi(2.0 * libm::atan2f(z, w)) * c2 } else { 0.0 };
 
         // A steady turn about world down is a mix of body rates when banked.
-        let down = down_in_body(q);
-        let yaw = (self.yaw_gain * heading + target.yaw_rate * down[2])
-            .clamp(-self.max_yaw_rate, self.max_yaw_rate);
-        [
-            speed * ax + target.yaw_rate * down[0],
-            speed * ay + target.yaw_rate * down[1],
-            yaw,
-        ]
+        let [sn, se, sd] = target.swing;
+        let feed = into_body(q, [sn, se, sd + target.yaw_rate]);
+        let yaw = (self.yaw_gain * heading + feed[2]).clamp(-self.max_yaw_rate, self.max_yaw_rate);
+        [speed * ax + feed[0], speed * ay + feed[1], yaw]
     }
 }
 
@@ -154,7 +157,7 @@ mod tests {
     }
 
     fn rates(target: [f32; 4], q: [f32; 4]) -> [f32; 3] {
-        T.rates(&AttitudeTarget { q: target, yaw_rate: 0.0 }, q)
+        T.rates(&AttitudeTarget { q: target, ..AttitudeTarget::LEVEL }, q)
     }
 
     #[test]
@@ -250,5 +253,35 @@ mod tests {
         }
         let (r, p, y) = q.euler_angles();
         assert!((r / D2R - 30.0).abs() < 0.1 && p.abs() < 0.002 && (y - 2.0).abs() < 0.01, "{r} {p} {y}");
+    }
+
+    #[test]
+    fn world_vectors_rotate_into_the_body() {
+        for q in [deg(30.0, 0.0, 0.0), deg(10.0, -40.0, 120.0), deg(170.0, 20.0, -60.0)] {
+            let want = unit(q).inverse() * Vector3::new(1.0, -2.0, 0.5);
+            let got = into_body(q, [1.0, -2.0, 0.5]);
+            assert!((Vector3::from(got) - want).norm() < 1e-4, "{q:?}");
+        }
+    }
+
+    /// With the swing fed forward, a target that keeps turning is followed
+    /// without lag.
+    #[test]
+    fn swing_removes_the_lag_behind_a_turning_target() {
+        let dt = 0.0005;
+        for feed in [false, true] {
+            let mut q = unit(deg(0.0, 0.0, 0.0));
+            let mut angle = 0.0f32;
+            for _ in 0..1600 {
+                let mut t = AttitudeTarget::from_euler([0.0, angle, 0.0], 0.0);
+                if feed {
+                    t.swing = [0.0, 0.6, 0.0];
+                }
+                q *= UnitQuaternion::from_scaled_axis(Vector3::from(T.rates(&t, arr(q))) * dt);
+                angle += 0.6 * dt;
+            }
+            let lag = (angle - q.euler_angles().1) / D2R;
+            assert!(if feed { lag.abs() < 0.1 } else { lag > 3.0 }, "feed {feed}: lag {lag}");
+        }
     }
 }

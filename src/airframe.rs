@@ -218,6 +218,12 @@ impl Airframe {
         self.speed_curve.throttle(self.hover_speed())
     }
 
+    /// Throttle command that gives `newtons` of total thrust, steady.
+    pub fn throttle_for_thrust(&self, newtons: f32) -> f32 {
+        let frac = (newtons / self.max_thrust).clamp(0.0, 1.0);
+        self.speed_curve.throttle(libm::sqrtf(frac))
+    }
+
     /// Spin-up and spin-down time constants of one motor, seconds.
     pub fn motor_tau_directions(&self, motor: usize) -> (f32, f32) {
         let r = self.motor_tau_up_down;

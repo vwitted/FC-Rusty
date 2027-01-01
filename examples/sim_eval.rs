@@ -35,6 +35,7 @@ use fc_rusty::sim::degrade::{ChannelFault, Degradation};
 use fc_rusty::sim::est_eval::{self, EstParams, EstRun, EstScenario};
 use fc_rusty::airframes;
 use fc_rusty::control::stack::Tuning;
+use fc_rusty::control::trajectory::Path;
 
 // ---------------------------------------------------------------- config
 
@@ -356,6 +357,15 @@ fn load_scenario(path: &str, overrides: &BTreeMap<String, Val>) -> Scenario {
                 sc.track_vel_ne = [x[0], x[1]];
             }
             "track_start_s" => sc.track_start_s = v.num(k),
+            // [radius m, speed m/s] and [size m, speed m/s]; control::trajectory.
+            "path_circle" => {
+                let x = v.nums(k);
+                sc.path = Some(Path::Circle { radius: x[0], speed: x[1] });
+            }
+            "path_figure8" => {
+                let x = v.nums(k);
+                sc.path = Some(Path::Figure8 { size: x[0], speed: x[1] });
+            }
             "start_yaw_deg" => sc.start_yaw_deg = v.num(k),
             "control_on_truth" => sc.control_on_truth = v.boolean(k),
             "gps_latency_s" => sc.gps_latency_s = v.num(k),

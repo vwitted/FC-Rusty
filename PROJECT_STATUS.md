@@ -273,6 +273,19 @@ d`).
    reversals grows with it. The MPC remains an option (`TUNING_INDI`). The
    `mpc_*` timing lines no longer time a solve.
 
+10. **Position control with feedforward flown in place of the position PD
+    and altitude PID wherever a position is held (2027-01-01). Host-tested;
+    not bench-tested or flown.** `FLIGHT_TUNING` is
+    `deadcat_7in::TUNING_INDI_FLAT` (`control/trajectory.rs`). Targets are
+    approached at up to 10 m/s, 3 m/s vertically, so a return home no longer
+    starts at the tilt limit. Landing and return home complete in the sim
+    with true thrust at 70 % of the airframe's figure. AltHold and the
+    failsafe descents keep the altitude PID. `TUNING_INDI_TILT` is the
+    previous set.
+    The `MEKF` line reports `accel_clip`, accel windows with a full-scale
+    sample per second. Near zero is expected; if not, balance props or soften
+    the mount.
+
 ## ****Alpha Complete 03-05-2026****
 
 ### post-Alpha tweaks
@@ -493,7 +506,8 @@ All host-tested (`cargo test --lib --no-default-features --target x86_64-unknown
 | Attitude law     | `control/attitude.rs`    | Tilt before heading, quaternion, inner rate. Flown |
 | Attitude MPC     | `control/mpc.rs`         | 6-state roll/pitch/yaw+rates, tinympc ADMM, 100 Hz. Option, not selected |
 | Altitude hold    | `control/altitude.rs`    | PID + hover feedforward, anti-windup, gated on PosKF.ready   |
-| Position PD      | `control/position.rs`    | Horizontal hold, world→body rotation, tilt-limited — **written, not yet wired** |
+| Position PD      | `control/position.rs`    | Horizontal hold, world→body rotation, tilt-limited. Option, not selected |
+| Trajectory       | `control/trajectory.rs`  | Smooth reference and flatness map, three axes. Flown in the position modes |
 | Quad-X mixer     | `control/mixer.rs`       | Airmode + no-airmode paths, phantom-thrust prevention         |
 | Arming FSM       | `control/arming.rs`      | Pre-arm (thr/lvl/imu/rc/altitude_ref), soft baro-or-GPS gate, failsafe-on-RC-loss (never disarms; control loop chooses descent), IMU-loss-only auto-disarm |
 | PosKF            | `estimation.rs`          | 8-state linear KF (p, v, baro error, ground height); GPS position + GPS velocity + baro + rangefinder + IMU predict |

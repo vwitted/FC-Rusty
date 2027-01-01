@@ -43,6 +43,9 @@ GA_ROBUST=1              ga_tune: add torque, vibration, telemetry, battery
 GA_DETAIL=1              with GA_EVAL: print every case's score as CSV
 ```
 
+`path_compare <tuning>...` holds a point in wind and flies circles and
+figure-eights with the estimators in the loop. TRUTH=1 uses true state.
+
 `inner_compare <tuning>...` flies named sets side by side, then over a grid
 of model errors. `sim_eval --airframe <name> --tuning <name>` runs the
 estimator scenarios with one.

@@ -57,6 +57,7 @@
 // dependency on the wall clock that would otherwise make the timeout
 // untestable.
 
+use crate::control::trajectory::{FlatPosition, Goal, Motion, PosRef};
 use crate::control::altitude::AltitudeController;
 use crate::control::position::PositionController;
 
@@ -642,6 +643,8 @@ pub struct NavState {
     pub rescue_returning: bool,
     pub alt_ctrl: AltitudeController,
     pub pos_ctrl: PositionController,
+    /// Flies positions in place of `pos_ctrl` and `alt_ctrl` when present.
+    pub flat: Option<FlatPosition>,
 }
 
 impl NavState {
@@ -662,8 +665,82 @@ impl NavState {
             rescue_returning: false,
             alt_ctrl,
             pos_ctrl,
+            flat: None,
         }
     }
+
+    /// Hold `pos_target` and `alt_target`. Sets `current_thrust`.
+    pub fn hold_position(&mut self, h: &Hold) -> HoldOutput {
+        if let Some(flat) = self.flat.as_mut() {
+            let down = |up: f32| -up;
+            let o = flat.step(
+                h.path.map_or(
+                    Goal::Point([self.pos_target[0], self.pos_target[1], down(self.alt_target)]),
+                    Goal::Path,
+                ),
+                &Motion {
+                    p: [h.position_ne[0], h.position_ne[1], down(h.altitude_up)],
+                    v: [h.velocity_ne[0], h.velocity_ne[1], down(h.vz_up)],
+                    roll: h.roll_rad,
+                    pitch: h.pitch_rad,
+                    yaw: h.yaw_rad,
+                },
+                h.yaw_target_rad,
+                self.pos_ctrl.tilt_limit_rad(),
+                h.dt,
+            );
+            self.current_thrust = o.throttle;
+            return HoldOutput { roll_rad: o.roll_rad, pitch_rad: o.pitch_rad, swing: o.swing };
+        }
+        let (target, alt) = match h.path {
+            Some(r) => ([r.p[0], r.p[1]], -r.p[2]),
+            None => (self.pos_target, self.alt_target),
+        };
+        let o = self.pos_ctrl.update(h.position_ne, h.velocity_ne, target, h.yaw_rad);
+        self.current_thrust = self.alt_ctrl.update(alt, h.altitude_up, h.vz_up, h.dt);
+        HoldOutput { roll_rad: o.roll_rad, pitch_rad: o.pitch_rad, swing: [0.0; 3] }
+    }
+}
+
+/// Input to [`NavState::hold_position`]: the aircraft now.
+#[derive(Clone, Copy, Debug)]
+pub struct Hold {
+    pub position_ne: [f32; 2],
+    pub velocity_ne: [f32; 2],
+    pub altitude_up: f32,
+    pub vz_up: f32,
+    pub roll_rad: f32,
+    pub pitch_rad: f32,
+    pub yaw_rad: f32,
+    pub yaw_target_rad: f32,
+    /// Follow this instead of the targets in `NavState`.
+    pub path: Option<PosRef>,
+    pub dt: f32,
+}
+
+impl Hold {
+    fn from_nav(inp: &NavInputs, est: &PosEstimate, yaw_ref: f32) -> Self {
+        Self {
+            position_ne: [est.position_ned[0], est.position_ned[1]],
+            velocity_ne: [est.velocity_ned[0], est.velocity_ned[1]],
+            altitude_up: est.altitude_up,
+            vz_up: est.vz_up,
+            roll_rad: inp.roll_rad,
+            pitch_rad: inp.pitch_rad,
+            yaw_rad: inp.yaw_rad,
+            yaw_target_rad: yaw_ref,
+            path: None,
+            dt: inp.dt,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HoldOutput {
+    pub roll_rad: f32,
+    pub pitch_rad: f32,
+    /// See `AttitudeTarget::swing`.
+    pub swing: [f32; 3],
 }
 
 /// Something the caller should log or act on. These were `defmt::info!`
@@ -697,6 +774,8 @@ pub struct NavOutputs {
     pub desired_pitch_rad: f32,
     pub desired_yaw_rad: f32,
     pub yaw_rate_dps: f32,
+    /// See `AttitudeTarget::swing`. Zero outside position hold.
+    pub swing: [f32; 3],
     pub thrust: f32,
     /// The logic wants the arming FSM disarmed. Previously a direct
     /// `arming.force_disarm()` call from inside the block.
@@ -761,13 +840,13 @@ fn rescue_levelling(inp: &NavInputs, st: &mut NavState) -> (bool, Option<NavEven
 /// One tick of the return-home sequence: fly to the NED origin (home) at
 /// `st.alt_target`, loiter `RESCUE_LAND_TIMEOUT_S` inside the arrival
 /// radius, then land. Shared by GpsHome and the return stage of
-/// GpsRescue. Sets `st.current_thrust`; returns (roll, pitch, event,
-/// disarm).
+/// GpsRescue. Sets `st.current_thrust`; returns (attitude, event, disarm).
 fn navigate_home(
     inp: &NavInputs,
     est: PosEstimate,
+    yaw_ref: f32,
     st: &mut NavState,
-) -> (f32, f32, Option<NavEvent>, bool) {
+) -> (HoldOutput, Option<NavEvent>, bool) {
     let dt = inp.dt;
     let mut event = None;
     let mut disarm = false;
@@ -794,18 +873,12 @@ fn navigate_home(
         }
     }
 
-    let pos_out = st.pos_ctrl.update(
-        [est.position_ned[0], est.position_ned[1]],
-        [est.velocity_ned[0], est.velocity_ned[1]],
-        st.pos_target,
-        inp.yaw_rad,
-    );
-    st.current_thrust = st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
+    let out = st.hold_position(&Hold::from_nav(inp, &est, yaw_ref));
     if st.rescue_landing && landing_complete(&est, st, inp.hover_throttle, dt, RESCUE_DISARM_ALT_M) {
         event = Some(NavEvent::AutoLandComplete);
         disarm = true;
     }
-    (pos_out.roll_rad, pos_out.pitch_rad, event, disarm)
+    (out, event, disarm)
 }
 
 /// Descent rate for a landing path: `base`, slowed to the final rate once
@@ -868,6 +941,9 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
     // the position loop still has to keep the slew honest, or the limit
     // would jump to 45 deg on the first tick after switching back in.
     st.pos_ctrl.set_compensation(inp.gps_accel_fresh, dt);
+    if let Some(flat) = st.flat.as_mut() {
+        flat.begin_tick();
+    }
 
     // ---- Heading hold ----
     //
@@ -893,6 +969,7 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
     let desired_pitch_rad;
     let desired_yaw_rad;
     let yaw_rate_dps;
+    let mut swing = [0.0; 3];
     let mut disarm = false;
     let mut event = None;
 
@@ -952,16 +1029,10 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
                 st.alt_target += rate * dt;
             }
             if let Some(est) = inp.pos_est.filter(|e| e.home_latched) {
-                let pos_out = st.pos_ctrl.update(
-                    [est.position_ned[0], est.position_ned[1]],
-                    [est.velocity_ned[0], est.velocity_ned[1]],
-                    st.pos_target,
-                    inp.yaw_rad,
-                );
-                desired_roll_rad = pos_out.roll_rad;
-                desired_pitch_rad = pos_out.pitch_rad;
-                st.current_thrust =
-                    st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
+                let o = st.hold_position(&Hold::from_nav(inp, &est, yaw_ref));
+                desired_roll_rad = o.roll_rad;
+                desired_pitch_rad = o.pitch_rad;
+                swing = o.swing;
             } else {
                 desired_roll_rad = 0.0;
                 desired_pitch_rad = 0.0;
@@ -989,9 +1060,10 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
                         st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
                 }
             } else if let Some(est) = inp.pos_est.filter(|e| e.home_latched && st.rescue_returning) {
-                let (r, p, ev, d) = navigate_home(inp, est, st);
-                desired_roll_rad = r;
-                desired_pitch_rad = p;
+                let (o, ev, d) = navigate_home(inp, est, yaw_ref, st);
+                desired_roll_rad = o.roll_rad;
+                desired_pitch_rad = o.pitch_rad;
+                swing = o.swing;
                 if ev.is_some() {
                     event = ev;
                 }
@@ -1009,16 +1081,10 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
                     st.touchdown_s = 0.0;
                     event = Some(NavEvent::RescueReturning);
                 }
-                let pos_out = st.pos_ctrl.update(
-                    [est.position_ned[0], est.position_ned[1]],
-                    [est.velocity_ned[0], est.velocity_ned[1]],
-                    st.pos_target,
-                    inp.yaw_rad,
-                );
-                desired_roll_rad = pos_out.roll_rad;
-                desired_pitch_rad = pos_out.pitch_rad;
-                st.current_thrust =
-                    st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
+                let o = st.hold_position(&Hold::from_nav(inp, &est, yaw_ref));
+                desired_roll_rad = o.roll_rad;
+                desired_pitch_rad = o.pitch_rad;
+                swing = o.swing;
             } else {
                 desired_roll_rad = 0.0;
                 desired_pitch_rad = 0.0;
@@ -1041,9 +1107,10 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
                         st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
                 }
             } else if let Some(est) = inp.pos_est.filter(|e| e.home_latched) {
-                let (r, p, ev, d) = navigate_home(inp, est, st);
-                desired_roll_rad = r;
-                desired_pitch_rad = p;
+                let (o, ev, d) = navigate_home(inp, est, yaw_ref, st);
+                desired_roll_rad = o.roll_rad;
+                desired_pitch_rad = o.pitch_rad;
+                swing = o.swing;
                 if ev.is_some() {
                     event = ev;
                 }
@@ -1095,21 +1162,13 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
                         * POS_HOLD_MAX_VEL_MPS
                         * dt;
                 }
-                let est = inp.pos_est.unwrap_or_default();
-                let po = st.pos_ctrl.update(
-                    [est.position_ned[0], est.position_ned[1]],
-                    [est.velocity_ned[0], est.velocity_ned[1]],
-                    st.pos_target,
-                    inp.yaw_rad,
-                );
-                desired_roll_rad = po.roll_rad;
-                desired_pitch_rad = po.pitch_rad;
-            } else {
-                // No usable GPS: the pilot steers attitude, as in AltHold
-                // (negated pitch: see STICK CONVENTION in the header).
-                desired_roll_rad = inp.roll_input * inp.max_angle_deg * DEG2RAD;
-                desired_pitch_rad = -inp.pitch_input * inp.max_angle_deg * DEG2RAD;
             }
+            // Where GPS cannot hold, the pilot steers attitude, as in AltHold
+            // (negated pitch: see STICK CONVENTION in the header).
+            let mut steer = [
+                inp.roll_input * inp.max_angle_deg * DEG2RAD,
+                -inp.pitch_input * inp.max_angle_deg * DEG2RAD,
+            ];
             if let Some(est) = inp.pos_est.filter(|e| e.altitude_ready) {
                 // Brake first where GPS allows; the throttle stick is ignored.
                 let hspeed = libm::sqrtf(
@@ -1119,8 +1178,14 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
                 if !gps_hold || hspeed < LAND_BRAKE_SPEED_MPS {
                     st.alt_target -= landing_rate(&est, LAND_DESCENT_RATE_MPS) * dt;
                 }
-                st.current_thrust =
-                    st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
+                if gps_hold {
+                    let o = st.hold_position(&Hold::from_nav(inp, &est, yaw_ref));
+                    steer = [o.roll_rad, o.pitch_rad];
+                    swing = o.swing;
+                } else {
+                    st.current_thrust =
+                        st.alt_ctrl.update(st.alt_target, est.altitude_up, est.vz_up, dt);
+                }
                 if landing_complete(&est, st, inp.hover_throttle, dt, LAND_DISARM_ALT_M) {
                     event = Some(NavEvent::LandComplete);
                     disarm = true;
@@ -1129,7 +1194,17 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
                 // Altitude went stale: blind for this tick, as FailsafeLand;
                 // mode selection drops Land without altitude next pass.
                 st.current_thrust = inp.hover_throttle * FAILSAFE_BLIND_THROTTLE_FRAC;
+                if let Some(est) = inp.pos_est.filter(|_| gps_hold) {
+                    let o = st.pos_ctrl.update(
+                        [est.position_ned[0], est.position_ned[1]],
+                        [est.velocity_ned[0], est.velocity_ned[1]],
+                        st.pos_target,
+                        inp.yaw_rad,
+                    );
+                    steer = [o.roll_rad, o.pitch_rad];
+                }
             }
+            [desired_roll_rad, desired_pitch_rad] = steer;
         }
         FlightMode::FailsafeBlind => {
             // RC lost AND no altitude reference. Open-loop throttle slightly
@@ -1148,6 +1223,7 @@ pub fn nav_step(inp: &NavInputs, st: &mut NavState) -> NavOutputs {
         desired_pitch_rad,
         desired_yaw_rad,
         yaw_rate_dps,
+        swing,
         thrust: st.current_thrust,
         disarm,
         event,

@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! trajectory  modes::nav_step, or OuterLoop::hold   -> attitude reference, thrust
+//! position    PD and altitude PID, or FlatPosition      -> attitude, throttle
 //! attitude    AttitudeLoop                          -> Setpoint
 //! inner       InnerLoop                             -> four motor commands
 //! ```
@@ -35,16 +36,26 @@ use crate::control::altitude::{AltitudeController, AltitudeGains};
 use crate::control::attitude::{AttitudeTarget, TiltTuning};
 use crate::control::indi::{Indi, IndiInput, IndiTuning};
 use crate::control::mixer::{ControlDemand, Mixer, QUAD_X};
-use crate::control::modes::{nav_step, NavInputs, NavOutputs, NavState};
+use crate::control::modes::{nav_step, Hold, NavInputs, NavOutputs, NavState};
 use crate::control::mpc::{AttitudeMpc, MpcModel, MAX_CMD_RAD};
 use crate::control::pid::{PidGains, PidLimits, RatePidController};
 use crate::control::position::{PositionController, PositionGains};
 use crate::control::rotor::{lead, RotorState};
+use crate::control::trajectory::{FlatPosition, FlatTuning, PosRef};
 
 const DEG2RAD: f32 = core::f32::consts::PI / 180.0;
 const RAD2DEG: f32 = 180.0 / core::f32::consts::PI;
 
 // ---- Selection ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionKind {
+    /// PD on position to a tilt angle, and a separate altitude PID.
+    Pd,
+    /// Smooth reference with acceleration and turn rate fed forward, in
+    /// three axes together (control::trajectory).
+    Flatness,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttitudeKind {
@@ -69,6 +80,7 @@ pub enum InnerKind {
 /// Which controller occupies each slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stack {
+    pub position: PositionKind,
     pub attitude: AttitudeKind,
     pub inner: InnerKind,
 }
@@ -122,7 +134,9 @@ pub struct Tuning {
     /// Gyro low-pass cutoff, Hz. 0 disables the filter.
     pub gyro_fc_hz: f32,
     pub altitude: AltitudeGains,
+    /// The flatness option takes only its tilt limits from here.
     pub position: PositionGains,
+    pub flat: FlatTuning,
     pub mpc: MpcTuning,
     pub angle_p: AnglePTuning,
     pub tilt: TiltTuning,
@@ -140,10 +154,11 @@ impl Tuning {
     /// The rate gains date from a 200 Hz loop. In the sim they limit-cycle
     /// (PROJECT_STATUS.md item 3); tune before flight.
     pub const BASE: Tuning = Tuning {
-        stack: Stack { attitude: AttitudeKind::Mpc, inner: InnerKind::Pid },
+        stack: Stack { position: PositionKind::Pd, attitude: AttitudeKind::Mpc, inner: InnerKind::Pid },
         gyro_fc_hz: 150.0,
         altitude: AltitudeGains { kp: 0.15, kd: 0.1, ki: 0.05 },
         position: PositionGains::DEFAULT,
+        flat: FlatTuning::BASE,
         mpc: MpcTuning {
             cmd_bound: MAX_CMD_RAD,
             tau_rate_s: MpcModel::FIRMWARE.tau_rate_s,
@@ -206,7 +221,7 @@ impl AttitudeLoop {
 
     /// Target [roll, pitch, yaw], rad, and rates, rad/s. Held until the next
     /// call. The modes set only the yaw rate, and `TiltPriority` uses only
-    /// that.
+    /// that. Clears the swing.
     pub fn set_reference(&mut self, angles_rad: [f32; 3], rates_rad: [f32; 3]) {
         match self {
             AttitudeLoop::Mpc(m) => m.set_reference(angles_rad, rates_rad),
@@ -217,6 +232,14 @@ impl AttitudeLoop {
             AttitudeLoop::TiltPriority(t) => {
                 *t = AttitudeTarget::from_euler(angles_rad, rates_rad[2]);
             }
+        }
+    }
+
+    /// How fast the thrust direction of the target turns: see
+    /// `AttitudeTarget::swing`. Only `TiltPriority` uses it.
+    pub fn set_swing(&mut self, swing: [f32; 3]) {
+        if let AttitudeLoop::TiltPriority(t) = self {
+            t.swing = swing;
         }
     }
 
@@ -274,8 +297,12 @@ pub struct PositionHold {
     pub position_ne: [f32; 2],
     pub velocity_ne: [f32; 2],
     pub target_ne: [f32; 2],
+    pub roll_rad: f32,
+    pub pitch_rad: f32,
     pub yaw_rad: f32,
     pub yaw_target_rad: f32,
+    /// Follow this instead of `target_ne` and `altitude_target`.
+    pub path: Option<PosRef>,
     /// See `modes::NavInputs::gps_accel_fresh`.
     pub gps_accel_fresh: bool,
 }
@@ -291,12 +318,17 @@ impl OuterLoop {
     /// period this loop runs at, seconds.
     pub fn new(model: &Airframe, tuning: &Tuning, dt: f32) -> Self {
         let hover_throttle = model.hover_throttle();
+        let mut nav = NavState::new(
+            AltitudeController::new(tuning.altitude, hover_throttle),
+            PositionController::new(tuning.position),
+            hover_throttle,
+        );
+        nav.flat = match tuning.stack.position {
+            PositionKind::Pd => None,
+            PositionKind::Flatness => Some(FlatPosition::new(model, tuning.flat)),
+        };
         Self {
-            nav: NavState::new(
-                AltitudeController::new(tuning.altitude, hover_throttle),
-                PositionController::new(tuning.position),
-                hover_throttle,
-            ),
+            nav,
             attitude: AttitudeLoop::new(tuning, dt),
             hover_throttle,
         }
@@ -319,6 +351,7 @@ impl OuterLoop {
             [out.desired_roll_rad, out.desired_pitch_rad, out.desired_yaw_rad],
             [0.0, 0.0, out.yaw_rate_dps * core::f32::consts::PI / 180.0],
         );
+        self.attitude.set_swing(out.swing);
         out
     }
 
@@ -326,22 +359,41 @@ impl OuterLoop {
     /// sim scenarios that prescribe the target. Returns the [roll, pitch]
     /// reference, rad, when a position is held.
     pub fn hold(&mut self, h: &HoldInputs) -> Option<[f32; 2]> {
-        self.nav.current_thrust =
-            self.nav.alt_ctrl.update(h.altitude_target, h.altitude_up, h.vz_up, h.dt);
-        h.position.map(|p| {
-            self.nav.pos_ctrl.set_compensation(p.gps_accel_fresh, h.dt);
-            let out =
-                self.nav.pos_ctrl.update(p.position_ne, p.velocity_ne, p.target_ne, p.yaw_rad);
-            self.attitude
-                .set_reference([out.roll_rad, out.pitch_rad, p.yaw_target_rad], [0.0; 3]);
-            [out.roll_rad, out.pitch_rad]
-        })
+        if let Some(flat) = self.nav.flat.as_mut() {
+            flat.begin_tick();
+        }
+        let Some(p) = h.position else {
+            self.nav.current_thrust =
+                self.nav.alt_ctrl.update(h.altitude_target, h.altitude_up, h.vz_up, h.dt);
+            return None;
+        };
+        self.nav.pos_ctrl.set_compensation(p.gps_accel_fresh, h.dt);
+        self.nav.pos_target = p.target_ne;
+        self.nav.alt_target = h.altitude_target;
+        let out = self.nav.hold_position(&Hold {
+            position_ne: p.position_ne,
+            velocity_ne: p.velocity_ne,
+            altitude_up: h.altitude_up,
+            vz_up: h.vz_up,
+            roll_rad: p.roll_rad,
+            pitch_rad: p.pitch_rad,
+            yaw_rad: p.yaw_rad,
+            yaw_target_rad: p.yaw_target_rad,
+            path: p.path,
+            dt: h.dt,
+        });
+        self.attitude.set_reference([out.roll_rad, out.pitch_rad, p.yaw_target_rad], [0.0; 3]);
+        self.attitude.set_swing(out.swing);
+        Some([out.roll_rad, out.pitch_rad])
     }
 
     /// Disarmed: clear controller state.
     pub fn reset(&mut self) {
         self.attitude.reset();
         self.nav.alt_ctrl.reset();
+        if let Some(flat) = self.nav.flat.as_mut() {
+            flat.reset();
+        }
         self.nav.current_thrust = self.hover_throttle;
         self.nav.rescue_loiter_s = None;
         self.nav.rescue_landing = false;
@@ -635,6 +687,9 @@ mod tests {
                     position_ne: [3.0, 0.0],
                     velocity_ne: [0.0; 2],
                     target_ne: [0.0; 2],
+                    roll_rad: 0.0,
+                    pitch_rad: 0.0,
+                    path: None,
                     yaw_rad: 0.0,
                     yaw_target_rad: 0.0,
                     gps_accel_fresh: true,

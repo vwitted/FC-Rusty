@@ -60,8 +60,8 @@ fc-firmware/
   in `src/airframes/`. Derived quantities are methods.
 - `Tuning` (`src/control/stack.rs`): which controller fills each slot, and
   settings for all of them. Belongs to one airframe and one combination.
-- `OuterLoop` (100 Hz, `navigation_task`): mode logic, altitude and position
-  hold, attitude slot. MPC and angle-P output rate setpoints; the
+- `OuterLoop` (100 Hz, `navigation_task`): mode logic, position slot (PD and
+  altitude PID, or `FlatPosition`), attitude slot. MPC and angle-P output rate setpoints; the
   tilt-prioritised law outputs its target, which `InnerLoop` tracks.
 - `InnerLoop` (8 kHz, `control_loop`): inner slot (PID and mixer, or INDI
   and constrained allocation), then the rotor-speed loop if enabled.

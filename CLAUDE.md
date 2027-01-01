@@ -28,7 +28,7 @@ It is not tied to one aircraft. Everything airframe-specific lives in
 interchangeable options in the slots of `src/control/stack.rs`. See
 `PROJECT_STATUS.md` for the full state snapshot.
 
-Control cascade as configured: Position PD (100 Hz) →
+Control cascade as configured: smooth reference and flatness position control (100 Hz) →
 tilt-prioritised attitude law (8 kHz) → INDI (2 kHz, filters at 8 kHz) →
 DShot (8 kHz). PosKF 8-state (GPS + baro + rangefinder + IMU predict)
 at 100 Hz; MEKF attitude at 8 kHz.

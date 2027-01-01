@@ -14,6 +14,7 @@ use crate::control::mpc::MPC_DT;
 use crate::control::position::PositionGains;
 use crate::control::stack::{HoldInputs, InnerInput, InnerLoop, OuterLoop, PositionHold, Setpoint, Tuning};
 use crate::control::attitude::quat_from_euler;
+use crate::control::trajectory::Path;
 use crate::imu_filter::Biquad;
 use crate::sim::conditions::{CommandDelay, Conditions, EscTelemetry, PropWashState, RotorVibrationState};
 use crate::sim::degrade::{Degradation, Degrader};
@@ -225,6 +226,9 @@ pub struct HarnessCfg {
     /// question about position, which is why its wind column was flat.
     /// Mutually exclusive with `cmd`: both drive the MPC reference.
     pub pos_hold: bool,
+    /// With `pos_hold`: fly this path instead of holding the origin.
+    /// `pos_rms` and `pos_max` are then errors from the path.
+    pub path: Option<Path>,
     /// Call the trace callback once per INNER step instead of once per
     /// outer tick.
     ///
@@ -366,6 +370,7 @@ impl HarnessCfg {
             initial_attitude_deg: [0.0; 3],
             initial_rates_dps: [0.0; 3],
             pos_hold: false,
+            path: None,
             firmware_mode: None,
             skip_rescue_levelling: false,
             use_estimator: false,
@@ -798,7 +803,10 @@ pub fn run_case(
                         position_ne: [sim.state.x, sim.state.y],
                         velocity_ne: [sim.state.vx, sim.state.vy],
                         target_ne: [0.0, 0.0],
+                        roll_rad: angle[0] * DEG2RAD,
+                        pitch_rad: angle[1] * DEG2RAD,
                         yaw_rad: sim.state.yaw * DEG2RAD,
+                        path: h.path.map(|p| p.at(t, h.target_alt)),
                         yaw_target_rad: 0.0,
                         gps_accel_fresh,
                     }),
@@ -909,7 +917,9 @@ pub fn run_case(
         att_sq += (att * att) as f64;
         let ae = alt - h.target_alt;
         alt_sq += (ae * ae) as f64;
-        let pe = libm::sqrtf(sim.state.x * sim.state.x + sim.state.y * sim.state.y);
+        let goal = h.path.map_or([0.0; 3], |p| p.at(t, h.target_alt).p);
+        let (dx, dy) = (sim.state.x - goal[0], sim.state.y - goal[1]);
+        let pe = libm::sqrtf(dx * dx + dy * dy);
         pos_sq += (pe * pe) as f64;
         pos_max = pos_max.max(pe);
     }
@@ -974,7 +984,7 @@ mod tests {
         use crate::control::stack::{AttitudeKind, InnerKind, Stack};
         for attitude in [AttitudeKind::Mpc, AttitudeKind::AngleP, AttitudeKind::TiltPriority] {
             for inner in [InnerKind::Pid, InnerKind::Indi] {
-                let mut tun = Tuning { stack: Stack { attitude, inner }, ..Tuning::BASE };
+                let mut tun = Tuning { stack: Stack { attitude, inner, ..Tuning::BASE.stack }, ..Tuning::BASE };
                 tun.pid.rate = crate::control::pid::PidGains { kp: 0.009, ki: 0.005, kd: 0.00015 };
                 let h = HarnessCfg { total_s: 4.0, pos_hold: true, ..HarnessCfg::firmware_rates(RACER_5IN) };
                 let m = run_case(&h, &tun, Degradation::none(), 1, None);

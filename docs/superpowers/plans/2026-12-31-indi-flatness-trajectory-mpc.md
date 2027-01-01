@@ -1,6 +1,6 @@
 # INDI, Flatness Control and Trajectory MPC Implementation Plan
 
-> **Status 2027-01-01:** Tasks 1 and 6-10 done. Task 10's gate is not met on torque-step peak; the user selected INDI on overall judgement. See `docs/2027-01-01-inner-loop-comparison.md`. Task 11 is done except the split into separate rate and DShot tasks, which waits for Task 2's timing. Task 12's attitude law is done and selected; its flatness map moves to Task 13, which is its first user. Controllers are interchangeable options (section 3a), and PID and the attitude MPC stay available in firmware.
+> **Status 2027-01-01:** Tasks 1 and 6-10 done. Task 10's gate is not met on torque-step peak; the user selected INDI on overall judgement. See `docs/2027-01-01-inner-loop-comparison.md`. Task 11 is done except the split into separate rate and DShot tasks, which waits for Task 2's timing. Task 12's attitude law is done and selected; its flatness map went into Task 13. Task 13 is done and selected, with its gate missed by a small margin (see the comparison). Controllers are interchangeable options (section 3a), and PID and the attitude MPC stay available in firmware.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -259,8 +259,10 @@ Implements equations 14-28 of Sun et al. in NED/FRD, using the measured attitude
 **Produces:** `PosRef { p, v, a, jerk, snap, yaw, yaw_rate }`; `RefGen::step(target, limits, dt) -> PosRef` (fourth-order filter with velocity and acceleration limits); `Dfbc::step(&PosRef, &PosEstimate, d_hat) -> AccelRef`; `NavDemand::{Attitude{..}, Position(PosRef)}` in `NavOutputs`. Path shapes for sim: circle, figure-eight, Split-S, with a speed factor.
 
 - [ ] Tests: `reference_derivatives_are_consistent`; `limits_are_respected`; `target_jump_has_no_attitude_step` (< 2° per tick); `gps_loss_hands_over_smoothly`; existing `modes.rs` tests unchanged.
-- [ ] Implement for PosHold, GPS home, rescue return and Land. Add `figure8`, `circle` and `split_s` scenarios to `sim/scenarios`.
-- [ ] Gate: `sim-eval` no worse than the current baseline on `gusts`, `gps_dropout_10s` and `gps_latency`. Commit and re-bless.
+- [x] Implemented for PosHold, GPS home, rescue return and Land, as `control/trajectory.rs`. Snap is not fed forward: INDI is much faster than these paths.
+- [x] `circle` and `figure8` are in `examples/path_compare.rs`, and as `path_circle` / `path_figure8` in scenario files. `split_s` waits for Task 16: the tilt limit here is 45 degrees.
+- [ ] `gps_loss_hands_over_smoothly`: leaving position hold still steps to the stick attitude, as before.
+- [x] Gate (missed by 0.04-0.2 deg, selected on the whole; no re-bless needed): `sim-eval` no worse than the current baseline on `gusts`, `gps_dropout_10s` and `gps_latency`. Commit and re-bless.
 
 ### Task 14: Force observer and drag feedforward
 

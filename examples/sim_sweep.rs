@@ -247,6 +247,7 @@ fn harness_cfg(cfg: &Degradation, r: Rates, dual: bool) -> (HarnessCfg, Tuning) 
         initial_attitude_deg: [0.0; 3],
         initial_rates_dps: [0.0; 3],
         pos_hold: false,
+        path: None,
         firmware_mode: None,
         skip_rescue_levelling: false,
         // --estimator runs the firmware's MEKF and feeds the controller its

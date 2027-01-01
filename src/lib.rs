@@ -50,6 +50,7 @@ pub mod control {
     pub mod rotor;
     pub mod stack;
     pub mod sync_filter;
+    pub mod trajectory;
 }
 
 // Plant characterisation: the record format a capture writes, and the

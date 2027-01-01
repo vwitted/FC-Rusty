@@ -100,17 +100,59 @@ Added the same day. `indi` against `indi_tilt`, which the firmware now flies
 | `airmode_transitions`, tilt-estimate RMS deg | 1.40 | 1.93 |
 | `accel_saturation`, tilt-estimate RMS deg | 2.52 | 4.21 |
 
-The last two rows use 16 seeds. Both are the estimator's. In the first the
-aircraft now reaches the +/-40 degree reversals it used to fall short of, and
-the error grows with the rate limit (3.13 at 200 deg/s). In the second, closing the
-loop on true attitude gives 0.48 degrees under either law: 20 g of vibration
-clips the accelerometer and the position loop then follows the biased
-estimate. The scenario's limit is 3.0, so it fails with this set. The PID
-sets fail it too, at 6.2-6.7.
+The last two rows use 16 seeds.
+
+- `airmode_transitions`: the aircraft now reaches the +/-40 degree reversals
+  it used to fall short of, and the error grows with the rate limit (3.13 at
+  200 deg/s). It rises on true state too, from 1.18 to 1.49.
+- `accel_saturation`: 20 g at 237 Hz clips every 10 ms window, and clipped
+  windows are discarded, so this is flight without an accelerometer. Tilt
+  comes from the gyro and GPS acceleration. With the controllers on true
+  state the error is 0.48 degrees under either law, so it needs the closed
+  loop to grow. Which part of the loop is responsible was not isolated.
+  Position control with feedforward brings it to 1.2. Not pursued further:
+  the `MEKF` log line now counts clipped windows (`accel_clip`), which shows
+  whether the aircraft ever does this.
 
 The MPC is slow because of its weights, not its horizon. Its terminal cost is
 already the infinite-horizon LQR cost, so away from its limits it is an LQR
 with a gain of 2.0 1/s. Its rate command is also limited to 40 deg/s.
+
+## Position control above both
+
+`indi_tilt` against `indi_flat`, which the firmware now flies: a smooth
+reference whose acceleration and jerk are fed forward
+(`control/trajectory.rs`). `path_compare`, six seeds, estimators in the loop.
+Distance from the path, RMS, m:
+
+| | PD | with feedforward | the same, on true state |
+|---|---|---|---|
+| Hold, calm | 0.87 | 0.89 | 0.00 |
+| Hold, 15 m/s wind | 2.48 | 2.00 | 2.03 |
+| Hold, 22 m/s wind | 4.87 | 3.93 | 4.34 |
+| Circle 10 m, 6 m/s | 8.98 | 1.49 | 0.22 |
+| Circle 10 m, 8 m/s | 12.48 | 3.62 | 0.33 |
+| Figure 8 15 m, 9 m/s | 8.95 | 0.76 | 0.26 |
+| Circle 6 m/s, thrust 70 % of the figure | 9.02 | 1.63 | 0.29 |
+
+The PD is only given the point, not its velocity, so moving paths are not
+what it was built for. None was lost.
+
+Tilt-estimate RMS, deg, against the plan's gate ("no worse"), 36 seeds:
+
+| | PD | with feedforward |
+|---|---|---|
+| `gusts` | 0.51 | 0.55 |
+| `gps_dropout_10s` | 2.2 | 2.4 |
+| `gps_latency` | 0.65 | 0.82 |
+
+**The gate is missed on all three**, by 0.04-0.2 degrees against a limit of
+3.0. It was selected on the whole. Firmware leaves position hold when GPS
+goes stale, which `gps_dropout_10s` does not model.
+
+- Steady wind still leaves an offset. Plan Task 14 removes it.
+- On paths the estimator now sets the error: compare the last two columns. In
+  a sustained 8 m/s turn its tilt error is 6.6 degrees.
 
 ## Limits
 

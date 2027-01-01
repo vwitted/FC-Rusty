@@ -53,6 +53,7 @@ use crate::sim::conditions::{CommandDelay, Conditions, EscTelemetry, PropWashSta
 use crate::sim::degrade::{Degradation, Degrader};
 use crate::airframe::Airframe;
 use crate::airframes::RACER_5IN;
+use crate::control::trajectory::Path;
 use crate::control::stack::{HoldInputs, InnerInput, InnerLoop, OuterLoop, PositionHold, Setpoint, Tuning};
 use crate::sim::harness::{FailCause, Rates, FLYAWAY_MARGIN_M};
 use crate::sim::mag_sim::{MagSim, MagSimParams};
@@ -290,6 +291,10 @@ pub struct EstScenario {
     /// origin.
     pub track_vel_ne: [f32; 2],
     pub track_start_s: f32,
+    /// Under `pos_hold`, fly this path, from t = 0, in place of `track_*`.
+    pub path: Option<Path>,
+    /// What the controllers are told the aircraft is. `None`: the plant.
+    pub model: Option<Airframe>,
     /// True heading at the start, deg. The MEKF starts at 0, so a nonzero
     /// value is an unanchored-heading error (relative boot heading). The
     /// yaw reference starts here too, so the aircraft does not turn.
@@ -337,6 +342,8 @@ impl EstScenario {
             range: RangeSimParams::OFF,
             track_vel_ne: [0.0; 2],
             track_start_s: 0.0,
+            path: None,
+            model: None,
             start_yaw_deg: 0.0,
             wind: WindParams::OFF,
             gps_latency_s: 0.0,
@@ -357,6 +364,10 @@ pub struct EstRun {
     pub tilt_err_max_deg: f32,
     pub alt_err_max_m: f32,
     pub horiz_err_max_m: f32,
+    /// True horizontal distance from the position target: sum of squares
+    /// over `samples`, and maximum, m.
+    pub track_sq: f64,
+    pub track_err_max_m: f32,
     /// Largest overshoot past a commanded step, as a fraction of the step.
     pub max_overshoot: f32,
     /// Evidence that the scenario's fault actually fired.
@@ -546,7 +557,8 @@ pub fn run_traced(
     let r = Rates::FIRMWARE;
     let dt = r.dt;
     let dt_outer = dt * ACCEL_DECIMATION as f32;
-    let hover = sc.plant.hover_throttle();
+    let model = sc.model.unwrap_or(sc.plant);
+    let hover = model.hover_throttle();
 
     let mut sim = QuadSim::new_hovering(sc.plant, sc.start_alt);
     sim.wind_ned = sc.wind_ned;
@@ -631,9 +643,9 @@ pub fn run_traced(
     let mut yaw_ref = sc.start_yaw_deg * DEG2RAD;
     let mut yaw_i = 0usize;
 
-    let mut outer_loop = OuterLoop::new(&sc.plant, tun, r.outer_dt());
+    let mut outer_loop = OuterLoop::new(&model, tun, r.outer_dt());
     let mut delay = CommandDelay::new(sc.conditions.command_delay, [hover; 4]);
-    let mut inner_loop = InnerLoop::new(&sc.plant, tun, r.inner_hz());
+    let mut inner_loop = InnerLoop::new(&model, tun, r.inner_hz());
     inner_loop.start_airborne();
     let mut setpoint = Setpoint::Rate([0.0; 3]);
 
@@ -1033,7 +1045,10 @@ pub fn run_traced(
                     position_ne: pos,
                     velocity_ne: vel,
                     target_ne: track_target(sc, t),
+                    roll_rad: e[0],
+                    pitch_rad: e[1],
                     yaw_rad: e[2],
+                    path: sc.path.map(|p| p.at(t, alt_target)),
                     yaw_target_rad: yaw_ref,
                     gps_accel_fresh: gps_accel.is_fresh(),
                 }),
@@ -1188,6 +1203,8 @@ pub fn run_traced(
             out.tilt_err_max_deg = out.tilt_err_max_deg.max(tilt);
             out.alt_err_max_m = out.alt_err_max_m.max(ae.abs());
             out.horiz_err_max_m = out.horiz_err_max_m.max(he);
+            out.track_sq += (horiz * horiz) as f64;
+            out.track_err_max_m = out.track_err_max_m.max(horiz);
             if tilt > DIVERGED_TILT_DEG || ae.abs() > DIVERGED_ALT_M || he > DIVERGED_HORIZ_M {
                 out.est_diverged = true;
             }
@@ -1212,8 +1229,12 @@ pub fn run_traced(
 }
 
 /// The position-hold target at time `t`: the origin, or a constant-
-/// velocity track from it.
+/// velocity track from it, or a path.
 fn track_target(sc: &EstScenario, t: f32) -> [f32; 2] {
+    if let Some(path) = sc.path {
+        let p = path.at(t, 0.0).p;
+        return [p[0], p[1]];
+    }
     let s = (t - sc.track_start_s).max(0.0);
     [sc.track_vel_ne[0] * s, sc.track_vel_ne[1] * s]
 }
