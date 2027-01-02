@@ -324,8 +324,8 @@ Recursive least squares on filtered increments, following Blaha et al. equations
 
 **Files:** Modify `src/mpc_bench.rs`, `src/main.rs`.
 
-- [ ] Bench `TrajMpc` at 10, 15, 20 and 30 steps with caps 5, 10 and 20, using states replayed from sim flights as well as random ones. **User:** run `scripts/mpc-bench.sh`.
-- [ ] Add the MPC to `navigation_task`, selected through `Tuning`, defaulting to DFBC. Log solve maximum, cap hits and fallbacks.
+- [x] (built; board run outstanding) Bench `TrajMpc` at 10, 15, 20 and 30 steps with caps 5, 10 and 20, using states replayed from sim flights as well as random ones. **User:** run `scripts/mpc-bench.sh`.
+- [x] Add the MPC to `navigation_task`, selected through `Tuning`, defaulting to DFBC. Log solve maximum, cap hits and fallbacks.
 
 ### Task 18: Horizon, rate and architecture sweeps
 

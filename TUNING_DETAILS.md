@@ -92,6 +92,10 @@ configuration. One line per horizon and cap:
 Solves that never converge run to the cap, so size the period against the
 cap's `solve_max_us`, not a typical solve.
 
+Two more tables follow: `TRAJ_BENCH`, the trajectory MPC at four horizons and
+three caps, and `STEP_BENCH`, a whole position step under each law. The
+second must stay under 5000 us for the MPC to keep control in flight.
+
 A horizon is usable at a given MPC period only if `solve_max_us` fits inside
 it with headroom for the rest of the navigation task. The bench runs with
 nothing else active, so flight solves will be slower. Timings read zero in

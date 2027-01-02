@@ -130,21 +130,25 @@ pub const TUNING_INDI_TILT: Tuning = Tuning {
     ..TUNING_INDI
 };
 
-/// `TUNING_INDI_TILT` under position control with feedforward. Not flown yet.
+/// `TUNING_INDI_TILT` under position control with feedforward.
 pub const TUNING_INDI_FLAT: Tuning = Tuning {
     stack: Stack { position: PositionKind::Flatness, ..TUNING_INDI_TILT.stack },
     flat: FlatTuning::BASE,
     ..TUNING_INDI_TILT
 };
 
-/// `TUNING_INDI_FLAT` with the trajectory MPC for its feedback, and with that
-/// MPC's gain alone. To be compared, not flown.
-pub const TUNING_INDI_MPC: Tuning = Tuning {
-    stack: Stack { position: PositionKind::Mpc, ..TUNING_INDI_FLAT.stack },
-    ..TUNING_INDI_FLAT
-};
+/// `TUNING_INDI_FLAT` with an LQR gain on position, velocity and the
+/// acceleration it already has. As flown. Equal to it on ordinary flights and
+/// better at the tilt limit: docs/2027-01-01-inner-loop-comparison.md. Not
+/// flown yet.
 pub const TUNING_INDI_LQR: Tuning = Tuning {
     stack: Stack { position: PositionKind::Lqr, ..TUNING_INDI_FLAT.stack },
+    ..TUNING_INDI_FLAT
+};
+
+/// The same problem planned a second ahead. To be compared, not flown.
+pub const TUNING_INDI_MPC: Tuning = Tuning {
+    stack: Stack { position: PositionKind::Mpc, ..TUNING_INDI_FLAT.stack },
     ..TUNING_INDI_FLAT
 };
 

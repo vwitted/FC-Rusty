@@ -276,7 +276,7 @@ d`).
 
 10. **Position control with feedforward flown in place of the position PD
     and altitude PID wherever a position is held (2027-01-01). Host-tested;
-    not bench-tested or flown.** `FLIGHT_TUNING` is
+    not bench-tested or flown.** Was
     `deadcat_7in::TUNING_INDI_FLAT` (`control/trajectory.rs`). Targets are
     approached at up to 10 m/s, 3 m/s vertically, so a return home no longer
     starts at the tilt limit. Landing and return home complete in the sim
@@ -325,11 +325,17 @@ d`).
     `scripts/bench-fit.sh` works out each result. What to measure, in order:
     TUNING_DETAILS.md.
 
-15. **Trajectory MPC as an option (2027-01-01). Host-tested; not selected.**
+15. **Position control by LQR (2027-01-02). Host-tested; not bench-tested or
+    flown.** `FLIGHT_TUNING` is `deadcat_7in::TUNING_INDI_LQR`: item 10 with
+    an LQR gain on position, velocity and acceleration for its feedback. The
+    same on ordinary flights and a third better at the tilt limit, over 54
+    model errors. `TUNING_INDI_FLAT` is the previous set.
+16. **Trajectory MPC as an option (2027-01-01). Host-tested; not selected.**
     `control/traj_mpc.rs`: tilt and thrust limits over the next second, with
     the feedback law taking over from a late or unusable plan. It helps only
-    at the tilt limit, which no flight mode reaches. Not yet timed on the
-    board (plan Task 17). Results: docs/2027-01-01-inner-loop-comparison.md.
+    at the tilt limit, which no flight mode reaches. `scripts/mpc-bench.sh`
+    times it on the board; not yet run. In flight a position step over 5 ms
+    makes it step aside for a second. Results: docs/2027-01-01-inner-loop-comparison.md.
 
 ## ****Alpha Complete 03-05-2026****
 
@@ -553,7 +559,7 @@ All host-tested (`cargo test --lib --no-default-features --target x86_64-unknown
 | Altitude hold    | `control/altitude.rs`    | PID + hover feedforward, anti-windup, gated on PosKF.ready   |
 | Position PD      | `control/position.rs`    | Horizontal hold, world→body rotation, tilt-limited. Option, not selected |
 | Identification   | `control/online_id.rs`   | Motor effect and lag from flight, as multiples of the airframe file. Logged; live use off |
-| Trajectory MPC   | `control/traj_mpc.rs`    | 9-state, tilt cone, 1 s ahead; and its LQR gain alone. Options, not selected |
+| Trajectory MPC   | `control/traj_mpc.rs`    | 9-state, tilt cone, 1 s ahead; and its LQR gain alone. The gain is selected, the MPC is not |
 | Force observer   | `control/force_observer.rs` | Wind, and the error of the thrust figure, from accelerometer and rotor speed. Flown in the position modes |
 | Trajectory       | `control/trajectory.rs`  | Smooth reference and flatness map, three axes. Flown in the position modes |
 | Quad-X mixer     | `control/mixer.rs`       | Airmode + no-airmode paths, phantom-thrust prevention         |

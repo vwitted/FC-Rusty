@@ -315,6 +315,23 @@ impl<const P: usize, const C: usize> TrajMpc<P, C> {
     }
 }
 
+/// Starts for timing the solver: (state less the path's, tilt limit). From on
+/// the path, through errors a flight has, to far outside the limits, where
+/// it uses every iteration.
+pub fn bench_cases() -> [([f32; NX], f32); 6] {
+    let mut far = [0.0; NX];
+    [far[0], far[1], far[2]] = [-25.0, 18.0, 6.0];
+    [far[3], far[4], far[5]] = [6.0, -8.0, 2.0];
+    [
+        ([0.0; NX], 0.785),
+        ([0.8, -0.5, 0.2, 0.4, 0.3, -0.1, 0.5, -0.5, 0.2], 0.785),
+        ([2.0, 1.5, -0.8, -1.5, 1.0, 0.5, 3.0, 2.0, -1.0], 0.785),
+        ([2.0, 1.5, -0.8, -1.5, 1.0, 0.5, 3.0, 2.0, -1.0], 0.35),
+        (far, 0.785),
+        (far, 0.35),
+    ]
+}
+
 /// The same model and costs without limits or preview: feedback alone.
 pub struct TrajLqr {
     gain: SMatrix<f32, NU, NX>,

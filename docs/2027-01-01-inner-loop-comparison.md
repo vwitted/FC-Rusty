@@ -120,7 +120,7 @@ with a gain of 2.0 1/s. Its rate command is also limited to 40 deg/s.
 
 ## Position control above both
 
-`indi_tilt` against `indi_flat`, which the firmware now flies: a smooth
+`indi_tilt` against `indi_flat`: a smooth
 reference whose acceleration and jerk are fed forward
 (`control/trajectory.rs`). `path_compare`, six seeds, estimators in the loop.
 Distance from the path, RMS, m:
@@ -227,11 +227,11 @@ over 5 % worse in 18 of 54.
 ## Trajectory MPC
 
 `control/traj_mpc.rs`, selected as `PositionKind::Mpc` (`indi_mpc`), and its
-gain without limits or preview as `PositionKind::Lqr` (`indi_lqr`). Neither is
-flown. 20 steps of 50 ms, solved every 50 ms, at most 10 iterations.
+gain without limits or preview as `PositionKind::Lqr` (`indi_lqr`), which the
+firmware now flies. 20 steps of 50 ms, solved every 50 ms, at most 10 iterations.
 `path_compare`, distance from the path, RMS, m:
 
-| | feedback (flown) | LQR | MPC |
+| | feedback | LQR (selected) | MPC |
 |---|---|---|---|
 | True state: all 13 cases above, largest difference | | 0.01 | 0.02 |
 | True state: circle 10 m, 10 m/s (46 deg, limit 45) | 4.21 | 2.14 | 0.94 |
@@ -248,11 +248,32 @@ flown. 20 steps of 50 ms, solved every 50 ms, at most 10 iterations.
   The LQR is better than the MPC on the circle and 6 % worse on the figure 8.
 - Past the limit, at 11 m/s, the MPC is no better than the feedback.
 - The existing flight modes stay under 4 m/s² and never reach the limit.
-- Which to use is for plan Task 18 to decide, by its rule.
+- Whether the MPC replaces the LQR is for plan Task 18 to decide, by its rule.
 - tinympc-rs 0.2.0 has a sign error with an input reference
   (`set_initial_conditions`: B·u_ref is subtracted from the reference's
   mismatch, and should be added). `traj_mpc.rs` works around it.
   `control/mpc.rs` gives no input reference and is not affected.
+
+## LQR selected
+
+`ROBUST=1 path_compare`: mass and inertia x0.7-1.3, thrust x0.8-1.2, motor lag
+x0.7 and x1.4, all combinations, two seeds, estimators in the loop. Path error
+RMS, m, median / worst; then the largest peak. None of the 1080 was lost.
+
+| | feedback | LQR |
+|---|---|---|
+| Hold in gusts | 0.82 / 0.87, 1.56 | 0.81 / 0.88, 1.59 |
+| Circle 10 m, 8 m/s | 0.82 / 1.12, 2.08 | 0.79 / 1.09, 2.03 |
+| Figure 8 at 9 m/s | 0.79 / 0.95, 1.47 | 0.82 / 0.98, 1.61 |
+| The same, GPS 0.2 s late | 2.06 / 2.36, 5.18 | 2.05 / 2.24, 4.69 |
+| Circle 10 m, 10 m/s | 5.68 / 6.24, 11.27 | 3.80 / 4.71, 9.00 |
+
+- The gain at the limit is not from different position and velocity gains. The
+  feedback law given the LQR's has 6.35 m there. The LQR also feeds back the
+  acceleration the aircraft has, and commands ahead of its lag.
+- The lag it assumes matters there and little elsewhere. Half the assumed
+  value: 5.33 m at the limit, 0.95 on the circle. Twice: 1.80 and 0.68, but
+  the figure 8 has a worst case of 1.22 and a peak of 2.33.
 
 ## Limits
 

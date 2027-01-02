@@ -368,6 +368,19 @@ impl OuterLoop {
         }
     }
 
+    /// Time the last `navigate` took, s. The trajectory MPC steps aside for a
+    /// while after one that took too long.
+    pub fn navigate_took(&mut self, s: f32) {
+        if let Some(flat) = self.nav.flat.as_mut() {
+            flat.step_took(s);
+        }
+    }
+
+    /// What the trajectory MPC has done, if it is the one flying.
+    pub fn mpc_stats(&self) -> Option<crate::control::traj_mpc::MpcStats> {
+        self.nav.flat.as_ref().and_then(|f| f.mpc_stats())
+    }
+
     /// Run the flight-mode logic and pass its reference to the attitude
     /// loop.
     pub fn navigate(&mut self, inputs: &NavInputs) -> NavOutputs {

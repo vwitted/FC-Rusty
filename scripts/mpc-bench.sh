@@ -5,7 +5,8 @@
 #
 # Times AttitudeMpc at a menu of horizons (4 to 30 prediction steps), each
 # at iteration caps 5, 10, 20 and 50, on the board with the DWT cycle
-# counter. Logs one MPC_BENCH line per horizon and cap, then halts. It
+# counter. Then the trajectory MPC (TRAJ_BENCH) and a whole position step
+# under each law (STEP_BENCH). Logs one line per case, then halts. It
 # never initialises DShot, so no motor can spin and props do not matter.
 #
 # The table is the feasibility data for choosing the MPC horizon and rate:

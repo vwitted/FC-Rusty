@@ -708,7 +708,7 @@ mod tests {
         assert!(c.reference().p[0] <= GRAVITY / T.kp[0] + 0.01, "{:?}", c.reference());
     }
 
-    use crate::airframes::deadcat_7in::{TUNING_INDI_FLAT, TUNING_INDI_TILT};
+    use crate::airframes::deadcat_7in::{TUNING_INDI_FLAT, TUNING_INDI_LQR, TUNING_INDI_TILT};
     use crate::control::modes::{capture_targets, note_mode_change, EntryState, FlightMode, NavEvent, NavInputs, PosEstimate};
     use crate::control::stack::{InnerInput, InnerLoop, OuterLoop, PositionKind, Stack, Tuning};
     use crate::sim::{MotorForces, QuadSim};
@@ -840,10 +840,11 @@ mod tests {
             (FlightMode::GpsHome, [60.0, -40.0, -45.0], 4.0, 190.0, NavEvent::AutoLandComplete),
         ] {
             for thrust in [1.0, 0.7] {
-                for range in [true, false] {
-                    let f = fly(&TUNING_INDI_FLAT, mode, start, wind, thrust, range, 1.0, total);
+                for (law, range) in [("feedback", true), ("feedback", false), ("lqr", true), ("lqr", false)] {
+                    let t = if law == "lqr" { &TUNING_INDI_LQR } else { &TUNING_INDI_FLAT };
+                    let f = fly(t, mode, start, wind, thrust, range, 1.0, total);
                     let at = format!(
-                        "{mode:?} thrust x{thrust} range {range}: done {:?} {:?}, touch {:.2} m/s, tilt {:.1}, speed {:.1}, step {:.2}, end {:?}",
+                        "{law} {mode:?} thrust x{thrust} range {range}: done {:?} {:?}, touch {:.2} m/s, tilt {:.1}, speed {:.1}, step {:.2}, end {:?}",
                         f.disarmed_at, f.event, f.touchdown_speed, f.max_tilt_deg, f.max_speed, f.max_step_deg, f.end
                     );
                     assert!(f.disarmed_at.is_some() && f.event == Some(done), "{at}");
@@ -860,8 +861,11 @@ mod tests {
     fn a_return_starts_gently() {
         let start = [60.0, -40.0, -45.0];
         let go = |t| fly(t, FlightMode::GpsHome, start, 0.0, 1.0, true, 1.0, 8.0);
-        let (flat, pd) = (go(&TUNING_INDI_FLAT), go(&TUNING_INDI_TILT));
-        assert!(flat.max_step_deg < 2.0 && flat.max_tilt_deg < 30.0, "{} {}", flat.max_step_deg, flat.max_tilt_deg);
+        for t in [&TUNING_INDI_FLAT, &TUNING_INDI_LQR] {
+            let f = go(t);
+            assert!(f.max_step_deg < 2.0 && f.max_tilt_deg < 30.0, "{} {}", f.max_step_deg, f.max_tilt_deg);
+        }
+        let pd = go(&TUNING_INDI_TILT);
         assert!(pd.max_tilt_deg > 40.0, "{}", pd.max_tilt_deg);
     }
 
@@ -882,8 +886,10 @@ mod tests {
     #[test]
     fn carries_a_sudden_load() {
         let start = [0.0, 0.0, -10.0];
-        let f = fly(&TUNING_INDI_FLAT, FlightMode::PosHold, start, 0.0, 1.0, false, 1.3, 4.0);
-        assert!((f.end[2] - start[2]).abs() < 0.3, "{:?}", f.end);
+        for t in [&TUNING_INDI_FLAT, &TUNING_INDI_LQR] {
+            let f = fly(t, FlightMode::PosHold, start, 0.0, 1.0, false, 1.3, 4.0);
+            assert!((f.end[2] - start[2]).abs() < 0.3, "{:?}", f.end);
+        }
     }
 
     fn with(position: PositionKind) -> Tuning {

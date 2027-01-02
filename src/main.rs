@@ -196,7 +196,7 @@ use estimation::{
 /// The aircraft this build flies.
 const FLIGHT_AIRFRAME: Airframe = airframes::DEADCAT_7IN;
 /// Its controllers and gains.
-const FLIGHT_TUNING: Tuning = airframes::deadcat_7in::TUNING_INDI_FLAT;
+const FLIGHT_TUNING: Tuning = airframes::deadcat_7in::TUNING_INDI_LQR;
 
 const FLIGHT_IMU_FILTER: ImuFilterParams =
     ImuFilterParams { gyro_fc_hz: FLIGHT_TUNING.gyro_fc_hz, ..ImuFilterParams::DEFAULT };
@@ -3563,6 +3563,7 @@ async fn navigation_task() {
     let mut loop_time_us_max: u32 = 0;
     let mut loop_time_us_sum: u32 = 0;
     let mut mpc_time_us_max: u32 = 0;
+    let mut nav_time_us_max: u32 = 0;
     let mut mpc_time_us_last: u32 = 0;
     let mut mpc_iters_last: u32 = 0;
     let mut mpc_iters_max: u32 = 0;
@@ -3802,6 +3803,7 @@ async fn navigation_task() {
                 // The logic itself lives in control::modes::nav_step, so it
                 // can be tested. This block used to hold it inline, which is
                 // the only reason it was unreachable from any test.
+                let nav_start = cortex_m::peripheral::DWT::cycle_count();
                 let nav_out = outer.navigate(
                     &NavInputs {
                         mode: flight_mode,
@@ -3820,6 +3822,11 @@ async fn navigation_task() {
                             .load(core::sync::atomic::Ordering::Relaxed),
                     },
                 );
+                // Wall time, preemption by the fast executor included: that is
+                // how late the command is.
+                let nav_us = dwt_elapsed_us(nav_start);
+                nav_time_us_max = nav_time_us_max.max(nav_us);
+                outer.navigate_took(nav_us as f32 * 1e-6);
                 if let Some(ev) = nav_out.event {
                     match ev {
                         NavEvent::AutoLandComplete => {
@@ -3931,7 +3938,16 @@ async fn navigation_task() {
                 overrun_count,
             );
 
+            defmt::info!("position and mode logic: max {=u32} us", nav_time_us_max);
+            if let Some(s) = outer.mpc_stats() {
+                defmt::info!(
+                    "trajectory MPC: {=u32} solves, {=u32} at the iteration cap, {=u32} unusable, last {=u32} iterations",
+                    s.solves, s.capped, s.failed, s.last_iterations,
+                );
+            }
+
             // Reset timing stats each reporting period
+            nav_time_us_max = 0;
             loop_time_us_max = 0;
             loop_time_us_sum = 0;
             mpc_time_us_max = 0;
