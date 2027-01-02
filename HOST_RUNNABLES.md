@@ -52,6 +52,10 @@ shows what in-flight identification finds, and the effect of using it.
 
 `path_compare <tuning>...` holds a point in wind and flies circles and
 figure-eights with the estimators in the loop. TRUTH=1 uses true state.
+ROBUST=1 flies aircraft that differ from their file.
+
+`mpc_sweep stages|final` varies the trajectory MPC's settings, or compares
+control architectures on seeds kept for that. Results: `sim/MPC_SWEEP.md`.
 
 `inner_compare <tuning>...` flies named sets side by side, then over a grid
 of model errors. `sim_eval --airframe <name> --tuning <name>` runs the

@@ -248,7 +248,7 @@ firmware now flies. 20 steps of 50 ms, solved every 50 ms, at most 10 iterations
   The LQR is better than the MPC on the circle and 6 % worse on the figure 8.
 - Past the limit, at 11 m/s, the MPC is no better than the feedback.
 - The existing flight modes stay under 4 m/s² and never reach the limit.
-- Whether the MPC replaces the LQR is for plan Task 18 to decide, by its rule.
+- It does not replace the LQR: `sim/MPC_SWEEP.md`.
 - tinympc-rs 0.2.0 has a sign error with an input reference
   (`set_initial_conditions`: B·u_ref is subtracted from the reference's
   mismatch, and should be added). `traj_mpc.rs` works around it.

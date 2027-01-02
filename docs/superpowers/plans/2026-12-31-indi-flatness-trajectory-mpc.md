@@ -342,8 +342,8 @@ Staged, 8 seeds, fixed gains per stage, each finished with a holdout set:
 
 Architectures at the chosen point: DFBC+INDI, LQR+INDI, MPC+INDI, MPC+PID, and the existing PD + attitude MPC + PID. Scenarios: steps, figure-eight and Split-S at 60-110 % of available thrust, gusts and turbulence, payload step, battery at 20 %, descent through prop wash.
 
-- [ ] Metrics: position and heading RMSE and maximum, settling time, saturation fraction, constraint violation, solver statistics, crash rate. Run once on true state and once on the estimators.
-- [ ] Decision rule, fixed now: MPC becomes the default only for scenarios where it lowers position RMSE by at least 10 % or the crash rate, on holdout seeds, with estimators in the loop. Otherwise DFBC+INDI stays the default. Write up either result.
+- [x] (position error and losses only; `sim/MPC_SWEEP.md` lists what was not run) Metrics: position and heading RMSE and maximum, settling time, saturation fraction, constraint violation, solver statistics, crash rate. Run once on true state and once on the estimators.
+- [x] (2027-01-02: LQR+INDI is the default, MPC not selected) Decision rule, fixed now: MPC becomes the default only for scenarios where it lowers position RMSE by at least 10 % or the crash rate, on holdout seeds, with estimators in the loop. Otherwise DFBC+INDI stays the default. Write up either result.
 
 ---
 
@@ -355,7 +355,7 @@ Architectures at the chosen point: DFBC+INDI, LQR+INDI, MPC+INDI, MPC+PID, and t
 - [ ] Restrained, props on, low throttle: no oscillation; rotor and frame peaks where Task 3 found them.
 - [ ] Hover 30 s with blackbox: compare hover speed, torque estimates and `missed`. Then small attitude steps; compare rise time with sim.
 - [ ] Refit inertia, effectiveness and drag from the logs. Re-run the tuner if any value moved over 20 %.
-- [ ] PosHold and GPS home on DFBC. MPC only where Task 18 selected it.
+- [ ] PosHold and GPS home on the LQR. Task 18 did not select the MPC.
 
 ## Phase G - Autonomous flight (provisional)
 

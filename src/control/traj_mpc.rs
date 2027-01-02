@@ -39,6 +39,8 @@ type Input = SVector<f32, NU>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MpcTuning {
+    /// Steps planned: `PH`, or in host builds one of `AnyMpc`'s.
+    pub steps: usize,
     /// Length of a step, s.
     pub dt_s: f32,
     /// Lag of acceleration behind its command, s: horizontal (tilt) and
@@ -58,6 +60,7 @@ pub struct MpcTuning {
 impl MpcTuning {
     /// Costs that give about the gains of `FlatTuning::BASE`.
     pub const BASE: MpcTuning = MpcTuning {
+        steps: PH,
         dt_s: 0.05,
         lag_s: [0.125, 0.05],
         q_pos: [1.5, 9.0],
@@ -314,6 +317,58 @@ impl<const P: usize, const C: usize> TrajMpc<P, C> {
         self.command
     }
 }
+
+/// `TrajMpc` at a horizon chosen at run time. The solver's buffers are sized
+/// at compile time, so the firmware carries only `PH`.
+macro_rules! any_mpc {
+    ($($name:ident: $p:literal),+) => {
+        #[allow(clippy::large_enum_variant)]
+        pub enum AnyMpc {
+            Flown(TrajMpc),
+            $(#[cfg(not(feature = "firmware"))] $name(TrajMpc<$p, { $p - 1 }>),)+
+        }
+
+        impl AnyMpc {
+            /// `None` also for a horizon this build does not have.
+            pub fn new(t: &MpcTuning, tick_s: f32) -> Option<Self> {
+                match t.steps {
+                    PH => TrajMpc::new(t, tick_s).map(AnyMpc::Flown),
+                    $(#[cfg(not(feature = "firmware"))] $p => TrajMpc::new(t, tick_s).map(AnyMpc::$name),)+
+                    _ => None,
+                }
+            }
+
+            pub fn stats(&self) -> MpcStats {
+                match self {
+                    AnyMpc::Flown(m) => m.stats(),
+                    $(#[cfg(not(feature = "firmware"))] AnyMpc::$name(m) => m.stats(),)+
+                }
+            }
+
+            pub fn reset(&mut self) {
+                match self {
+                    AnyMpc::Flown(m) => m.reset(),
+                    $(#[cfg(not(feature = "firmware"))] AnyMpc::$name(m) => m.reset(),)+
+                }
+            }
+
+            pub fn solve(&mut self, x: State, limits: &Limits, reference: impl FnMut(usize) -> PosRef) -> bool {
+                match self {
+                    AnyMpc::Flown(m) => m.solve(x, limits, reference),
+                    $(#[cfg(not(feature = "firmware"))] AnyMpc::$name(m) => m.solve(x, limits, reference),)+
+                }
+            }
+
+            pub fn command(&mut self, x: &State) -> [f32; 3] {
+                match self {
+                    AnyMpc::Flown(m) => m.command(x),
+                    $(#[cfg(not(feature = "firmware"))] AnyMpc::$name(m) => m.command(x),)+
+                }
+            }
+        }
+    };
+}
+any_mpc!(H4: 4, H8: 8, H10: 10, H12: 12, H30: 30, H40: 40);
 
 /// Starts for timing the solver: (state less the path's, tilt limit). From on
 /// the path, through errors a flight has, to far outside the limits, where

@@ -17,7 +17,7 @@
 
 use crate::airframe::{Airframe, GRAVITY};
 use crate::control::force_observer::{ForceInput, ForceObserver};
-use crate::control::traj_mpc::{self, MpcStats, MpcTuning, TrajLqr, TrajMpc, PH};
+use crate::control::traj_mpc::{self, AnyMpc, MpcStats, MpcTuning, TrajLqr};
 
 type V3 = [f32; 3];
 
@@ -181,7 +181,7 @@ enum Planner {
     Feedback,
     Lqr(TrajLqr),
     Mpc {
-        mpc: TrajMpc,
+        mpc: AnyMpc,
         /// Outer ticks since the last solve, and ticks per solve.
         since: u32,
         every: u32,
@@ -254,7 +254,7 @@ impl FlatPosition {
         let planner = match law {
             Law::Feedback => None,
             Law::Lqr => TrajLqr::new(&tuning.mpc, dt).map(Planner::Lqr),
-            Law::Mpc => TrajMpc::new(&tuning.mpc, dt).map(|mpc| Planner::Mpc {
+            Law::Mpc => AnyMpc::new(&tuning.mpc, dt).map(|mpc| Planner::Mpc {
                 mpc,
                 since: 0,
                 every: (libm::roundf(tuning.mpc.dt_s / dt) as u32).max(1),
@@ -918,6 +918,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Mean delay of a step in acceleration, s: the area between command and
+    /// response over the size of the step. For a first-order lag, its time
+    /// constant. Steps of `tilt` rad or of `lift` times hover thrust.
+    fn lag(tilt: f32, lift: f32) -> f32 {
+        let model = DEADCAT_7IN;
+        let dt = 1.0 / 8000.0;
+        let mut sim = QuadSim::new_hovering(model, 100.0);
+        let mut inner = InnerLoop::new(&model, &TUNING_INDI_LQR, 1.0 / dt);
+        inner.start_airborne();
+        let hover = model.mass * GRAVITY;
+        let (mut area, mut v0) = (0.0, [0.0; 3]);
+        // A second to settle, then the step.
+        for k in 0..16_000 {
+            let on = k >= 8000;
+            let force = hover * if on { lift } else { 1.0 };
+            let roll = if on { tilt } else { 0.0 };
+            let s = &sim.state;
+            if k == 8000 {
+                v0 = [s.vx, s.vy, s.vz];
+            }
+            let imu = sim.read_imu();
+            let period = sim.rotor_speed.map(|v| {
+                Some(2.0e6 * core::f32::consts::PI / (v.max(0.02) * model.max_speed * model.pole_pairs as f32))
+            });
+            let q = s.q;
+            let cmd = inner.step(&InnerInput {
+                thrust: model.throttle_for_thrust(force),
+                setpoint: crate::control::stack::Setpoint::Attitude(
+                    crate::control::attitude::AttitudeTarget::from_euler([roll, 0.0, 0.0], 0.0),
+                ),
+                attitude: q,
+                gyro_dps: imu.gyro,
+                erpm_period_us: period,
+                specific_force: size(imu.accel),
+                dt,
+            });
+            sim.step(&MotorForces { motors: cmd.motors }, dt);
+            if on {
+                // Velocity the command would have given by now, less what
+                // there is: the area of the acceleration's shortfall.
+                let time = (k - 7999) as f32 * dt;
+                let s = &sim.state;
+                area = if tilt != 0.0 {
+                    time - (s.vy - v0[1]) / (GRAVITY * libm::sinf(tilt))
+                } else {
+                    time - (v0[2] - s.vz) / (GRAVITY * (lift - 1.0))
+                };
+            }
+        }
+        area
+    }
+
+    /// The lag the LQR and the MPC assume is the one below them. The thrust
+    /// figure is set longer than it is.
+    #[test]
+    fn the_lag_assumed_is_the_one_there_is() {
+        let want = TUNING_INDI_LQR.flat.mpc.lag_s;
+        for tilt in [3.0, 10.0, 20.0] {
+            let got = lag(tilt * D2R, 1.0);
+            assert!((got / want[0] - 1.0).abs() < 0.2, "{tilt} deg: {got} s");
+        }
+        let got = lag(0.0, 1.3);
+        assert!(got > 0.0 && got < want[1], "thrust: {got} s");
     }
 
     /// A solve that took too long hands over to the feedback law for a

@@ -335,7 +335,8 @@ d`).
     the feedback law taking over from a late or unusable plan. It helps only
     at the tilt limit, which no flight mode reaches. `scripts/mpc-bench.sh`
     times it on the board; not yet run. In flight a position step over 5 ms
-    makes it step aside for a second. Results: docs/2027-01-01-inner-loop-comparison.md.
+    makes it step aside for a second. Compared with the LQR and not chosen:
+    `sim/MPC_SWEEP.md`. Results: docs/2027-01-01-inner-loop-comparison.md.
 
 ## ****Alpha Complete 03-05-2026****
 
